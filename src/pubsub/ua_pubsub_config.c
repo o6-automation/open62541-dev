@@ -102,9 +102,12 @@ updatePubSubConfig(UA_Server *server,
 
     /* Configuration of Published DataSets: */
     UA_UInt32 pdsCount = (UA_UInt32)configurationParameters->publishedDataSetsSize;
-    UA_NodeId *publishedDataSetIdent = (UA_NodeId*)UA_calloc(pdsCount, sizeof(UA_NodeId));
-    if(!publishedDataSetIdent)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
+    UA_NodeId *publishedDataSetIdent = NULL;
+    if(pdsCount > 0) {
+        publishedDataSetIdent = (UA_NodeId*)UA_calloc(pdsCount, sizeof(UA_NodeId));
+        if(!publishedDataSetIdent)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
 
@@ -529,8 +532,12 @@ addSubscribedDataSet(UA_Server *server, const UA_NodeId dsReaderIdent,
        &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]) {
         UA_TargetVariablesDataType *tmpTargetVars = (UA_TargetVariablesDataType*)
             subscribedDataSet->content.decoded.data;
-        UA_FieldTargetVariable *targetVars = (UA_FieldTargetVariable *)
-            UA_calloc(tmpTargetVars->targetVariablesSize, sizeof(UA_FieldTargetVariable));
+        UA_FieldTargetVariable *targetVars = NULL;
+        if(tmpTargetVars->targetVariablesSize > 0) {
+            targetVars = (UA_FieldTargetVariable *)
+                UA_calloc(tmpTargetVars->targetVariablesSize,
+                          sizeof(UA_FieldTargetVariable));
+        }
 
         for(size_t index = 0; index < tmpTargetVars->targetVariablesSize; index++) {
             UA_FieldTargetDataType_copy(&tmpTargetVars->targetVariables[index],
@@ -934,7 +941,7 @@ generateWriterGroupDataType(const UA_WriterGroup *src,
     dst->groupPropertiesSize = src->config.groupProperties.mapSize,
 
     dst->dataSetWriters = (UA_DataSetWriterDataType*)
-        UA_calloc(src->writersCount, sizeof(UA_DataSetWriterDataType));
+        UA_Array_new(src->writersCount, &UA_TYPES[UA_TYPES_DATASETWRITERDATATYPE]);
     if(!dst->dataSetWriters) {
         UA_WriterGroupDataType_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -977,7 +984,8 @@ generateDataSetReaderDataType(const UA_DataSetReader *src,
     const UA_TargetVariables *targets =
         &src->config.subscribedDataSet.subscribedDataSetTarget;
     tmpTarget->targetVariables = (UA_FieldTargetDataType *)
-        UA_calloc(targets->targetVariablesSize, sizeof(UA_FieldTargetDataType));
+        UA_Array_new(targets->targetVariablesSize,
+                     &UA_TYPES[UA_TYPES_FIELDTARGETDATATYPE]);
     if(!tmpTarget->targetVariables)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     tmpTarget->targetVariablesSize = targets->targetVariablesSize;
@@ -997,7 +1005,7 @@ generateReaderGroupDataType(const UA_ReaderGroup *src,
 
     UA_String_copy(&src->config.name, &dst->name);
     dst->dataSetReaders = (UA_DataSetReaderDataType*)
-        UA_calloc(src->readersCount, sizeof(UA_DataSetReaderDataType));
+        UA_Array_new(src->readersCount, &UA_TYPES[UA_TYPES_DATASETREADERDATATYPE]);
     if(dst->dataSetReaders == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     dst->dataSetReadersSize = src->readersCount;
@@ -1091,7 +1099,7 @@ generatePubSubConnectionDataType(UA_Server* server,
     }
 
     dst->writerGroups = (UA_WriterGroupDataType*)
-        UA_calloc(src->writerGroupsSize, sizeof(UA_WriterGroupDataType));
+        UA_Array_new(src->writerGroupsSize, &UA_TYPES[UA_TYPES_WRITERGROUPDATATYPE]);
     if(!dst->writerGroups) {
         UA_PubSubConnectionDataType_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -1110,7 +1118,7 @@ generatePubSubConnectionDataType(UA_Server* server,
     }
 
     dst->readerGroups = (UA_ReaderGroupDataType*)
-        UA_calloc(src->readerGroupsSize, sizeof(UA_ReaderGroupDataType));
+        UA_Array_new(src->readerGroupsSize, &UA_TYPES[UA_TYPES_READERGROUPDATATYPE]);
     if(dst->readerGroups == NULL) {
         UA_PubSubConnectionDataType_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -1141,8 +1149,8 @@ generatePubSubConfigurationDataType(UA_Server* server,
     memset(configDT, 0, sizeof(UA_PubSubConfigurationDataType));
 
     configDT->publishedDataSets = (UA_PublishedDataSetDataType*)
-        UA_calloc(manager->publishedDataSetsSize,
-                  sizeof(UA_PublishedDataSetDataType));
+        UA_Array_new(manager->publishedDataSetsSize,
+                     &UA_TYPES[UA_TYPES_PUBLISHEDDATASETDATATYPE]);
     if(configDT->publishedDataSets == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     configDT->publishedDataSetsSize = manager->publishedDataSetsSize;
@@ -1162,7 +1170,8 @@ generatePubSubConfigurationDataType(UA_Server* server,
     }
 
     configDT->connections = (UA_PubSubConnectionDataType*)
-        UA_calloc(manager->connectionsSize, sizeof(UA_PubSubConnectionDataType));
+        UA_Array_new(manager->connectionsSize,
+                     &UA_TYPES[UA_TYPES_PUBSUBCONNECTIONDATATYPE]);
     if(configDT->connections == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
     configDT->connectionsSize = manager->connectionsSize;
