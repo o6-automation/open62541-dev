@@ -537,6 +537,8 @@ addSubscribedDataSet(UA_Server *server, const UA_NodeId dsReaderIdent,
             targetVars = (UA_FieldTargetVariable *)
                 UA_calloc(tmpTargetVars->targetVariablesSize,
                           sizeof(UA_FieldTargetVariable));
+            if(!targetVars)
+                return UA_STATUSCODE_BADOUTOFMEMORY;
         }
 
         for(size_t index = 0; index < tmpTargetVars->targetVariablesSize; index++) {
@@ -918,7 +920,6 @@ generateWriterGroupDataType(const UA_WriterGroup *src,
                             UA_WriterGroupDataType *dst) {
     memset(dst, 0, sizeof(UA_WriterGroupDataType));
 
-    UA_String_copy(&src->config.name, &dst->name);
     dst->enabled = src->config.enabled;
     dst->writerGroupId = src->config.writerGroupId;
     dst->publishingInterval = src->config.publishingInterval;
@@ -926,19 +927,26 @@ generateWriterGroupDataType(const UA_WriterGroup *src,
     dst->priority = src->config.priority;
     dst->securityMode = src->config.securityMode;
 
-    UA_ExtensionObject_copy(&src->config.transportSettings, &dst->transportSettings);
-    UA_ExtensionObject_copy(&src->config.messageSettings, &dst->messageSettings);
-
-    UA_StatusCode res =
-        UA_Array_copy(src->config.groupProperties.map,
-                      src->config.groupProperties.mapSize,
-                      (void**)&dst->groupProperties,
-                      &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    res |= UA_String_copy(&src->config.name, &dst->name);
+    res |= UA_ExtensionObject_copy(&src->config.transportSettings,
+                                   &dst->transportSettings);
+    res |= UA_ExtensionObject_copy(&src->config.messageSettings,
+                                   &dst->messageSettings);
     if(res != UA_STATUSCODE_GOOD) {
         UA_WriterGroupDataType_clear(dst);
         return res;
     }
-    dst->groupPropertiesSize = src->config.groupProperties.mapSize,
+
+    res = UA_Array_copy(src->config.groupProperties.map,
+                        src->config.groupProperties.mapSize,
+                        (void**)&dst->groupProperties,
+                        &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_WriterGroupDataType_clear(dst);
+        return res;
+    }
+    dst->groupPropertiesSize = src->config.groupProperties.mapSize;
 
     dst->dataSetWriters = (UA_DataSetWriterDataType*)
         UA_Array_new(src->writersCount, &UA_TYPES[UA_TYPES_DATASETWRITERDATATYPE]);
@@ -975,9 +983,17 @@ generateDataSetReaderDataType(const UA_DataSetReader *src,
                                        &dst->dataSetMetaData);
     res |= UA_ExtensionObject_copy(&src->config.messageSettings, &dst->messageSettings);
 
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_DataSetReaderDataType_clear(dst);
+        return res;
+    }
+
     UA_TargetVariablesDataType *tmpTarget = UA_TargetVariablesDataType_new();
-    if(!tmpTarget)
+    if(!tmpTarget) {
+        UA_DataSetReaderDataType_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    /* Ownership of tmpTarget moves to dst */
     UA_ExtensionObject_setValue(&dst->subscribedDataSet, tmpTarget,
                                 &UA_TYPES[UA_TYPES_TARGETVARIABLESDATATYPE]);
 
@@ -986,14 +1002,18 @@ generateDataSetReaderDataType(const UA_DataSetReader *src,
     tmpTarget->targetVariables = (UA_FieldTargetDataType *)
         UA_Array_new(targets->targetVariablesSize,
                      &UA_TYPES[UA_TYPES_FIELDTARGETDATATYPE]);
-    if(!tmpTarget->targetVariables)
+    if(!tmpTarget->targetVariables) {
+        UA_DataSetReaderDataType_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     tmpTarget->targetVariablesSize = targets->targetVariablesSize;
 
     for(size_t i = 0; i < tmpTarget->targetVariablesSize; i++) {
         res |= UA_FieldTargetDataType_copy(&targets->targetVariables[i].targetVariable,
                                            &tmpTarget->targetVariables[i]);
     }
+    if(res != UA_STATUSCODE_GOOD)
+        UA_DataSetReaderDataType_clear(dst);
 
     return res;
 }
@@ -1003,20 +1023,28 @@ generateReaderGroupDataType(const UA_ReaderGroup *src,
                             UA_ReaderGroupDataType *dst) {
     memset(dst, 0, sizeof(UA_ReaderGroupDataType));
 
-    UA_String_copy(&src->config.name, &dst->name);
+    UA_StatusCode res = UA_String_copy(&src->config.name, &dst->name);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_ReaderGroupDataType_clear(dst);
+        return res;
+    }
+
     dst->dataSetReaders = (UA_DataSetReaderDataType*)
         UA_Array_new(src->readersCount, &UA_TYPES[UA_TYPES_DATASETREADERDATATYPE]);
-    if(dst->dataSetReaders == NULL)
+    if(dst->dataSetReaders == NULL) {
+        UA_ReaderGroupDataType_clear(dst);
         return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     dst->dataSetReadersSize = src->readersCount;
 
     size_t i = 0;
     UA_DataSetReader *dsr, *dsr_tmp = NULL;
     LIST_FOREACH_SAFE(dsr, &src->readers, listEntry, dsr_tmp) {
-        UA_StatusCode res =
-            generateDataSetReaderDataType(dsr, &dst->dataSetReaders[i]);
-        if(res != UA_STATUSCODE_GOOD)
+        res = generateDataSetReaderDataType(dsr, &dst->dataSetReaders[i]);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_ReaderGroupDataType_clear(dst);
             return res;
+        }
         i++;
     }
 
@@ -1031,15 +1059,19 @@ generatePubSubConnectionDataType(UA_Server* server,
     const UA_DataType *publisherIdType;
     memset(dst, 0, sizeof(UA_PubSubConnectionDataType));
 
-    UA_String_copy(&src->config.name, &dst->name);
-    UA_String_copy(&src->config.transportProfileUri, &dst->transportProfileUri);
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    res |= UA_String_copy(&src->config.name, &dst->name);
+    res |= UA_String_copy(&src->config.transportProfileUri, &dst->transportProfileUri);
     dst->enabled = src->config.enabled;
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_PubSubConnectionDataType_clear(dst);
+        return res;
+    }
 
-    UA_StatusCode res =
-        UA_Array_copy(src->config.connectionProperties.map,
-                      src->config.connectionProperties.mapSize,
-                      (void**)&dst->connectionProperties,
-                      &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
+    res = UA_Array_copy(src->config.connectionProperties.map,
+                        src->config.connectionProperties.mapSize,
+                        (void**)&dst->connectionProperties,
+                        &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
     if(res != UA_STATUSCODE_GOOD) {
         UA_PubSubConnectionDataType_clear(dst);
         return res;
@@ -1065,12 +1097,17 @@ generatePubSubConnectionDataType(UA_Server* server,
         default:
             UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
                          "generatePubSubConnectionDataType(): publisher Id type is not supported");
+            UA_PubSubConnectionDataType_clear(dst);
             return UA_STATUSCODE_BADINTERNALERROR;
-            break;
     }
-    UA_Variant_setScalarCopy(&dst->publisherId,
-                             &src->config.publisherId,
-                             publisherIdType);
+
+    res = UA_Variant_setScalarCopy(&dst->publisherId,
+                                   &src->config.publisherId,
+                                   publisherIdType);
+    if(res != UA_STATUSCODE_GOOD) {
+        UA_PubSubConnectionDataType_clear(dst);
+        return res;
+    }
 
     /* Possibly, array size and dimensions of src->config->address and
      * src->config->connectionTransportSettings should be checked beforehand. */
