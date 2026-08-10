@@ -101,11 +101,104 @@ START_TEST(AddSubscriberUsingBinaryFile) {
     UA_ByteString_clear(&subscriberConfiguration);
 } END_TEST
 
+/* Load the subscriber-only configuration. It has no PublishedDataSets and its
+ * connection has no WriterGroups. So several arrays are of length zero. */
+static void
+loadSubscriberOnlyConfiguration(void) {
+    UA_ByteString subscriberConfiguration =
+        loadFile("../../tests/pubsub/check_subscriber_configuration.bin");
+    ck_assert(subscriberConfiguration.length > 0);
+    lockServer(server);
+    UA_StatusCode retVal =
+        UA_PubSubManager_loadPubSubConfigFromByteString(server, subscriberConfiguration);
+    unlockServer(server);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&subscriberConfiguration);
+}
+
+/* Zero-length arrays have to be encoded as empty arrays and not as null
+ * arrays. Otherwise the "empty" information gets lost in the round-trip. */
+START_TEST(SaveSubscriberOnlyConfiguration) {
+    loadSubscriberOnlyConfiguration();
+
+    UA_ByteString savedConfiguration = UA_BYTESTRING_NULL;
+    lockServer(server);
+    UA_StatusCode retVal =
+        UA_PubSubManager_getEncodedPubSubConfiguration(server, &savedConfiguration);
+    unlockServer(server);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(savedConfiguration.length, 0);
+
+    /* Decode the saved configuration again */
+    UA_ExtensionObject container;
+    UA_ExtensionObject_init(&container);
+    retVal = UA_decodeBinary(&savedConfiguration, &container,
+                             &UA_TYPES[UA_TYPES_EXTENSIONOBJECT], NULL);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    ck_assert_int_eq(container.encoding, UA_EXTENSIONOBJECT_DECODED);
+    ck_assert_ptr_eq((void*)(uintptr_t)container.content.decoded.type,
+                     (void*)(uintptr_t)&UA_TYPES[UA_TYPES_UABINARYFILEDATATYPE]);
+
+    UA_UABinaryFileDataType *binFile =
+        (UA_UABinaryFileDataType*)container.content.decoded.data;
+    ck_assert(UA_Variant_hasScalarType(&binFile->body,
+                                       &UA_TYPES[UA_TYPES_PUBSUBCONFIGURATIONDATATYPE]));
+    UA_PubSubConfigurationDataType *config =
+        (UA_PubSubConfigurationDataType*)binFile->body.data;
+
+    /* No PublishedDataSets, but an empty and not a null array */
+    ck_assert_uint_eq(config->publishedDataSetsSize, 0);
+    ck_assert_ptr_ne(config->publishedDataSets, NULL);
+
+    /* The connection has no WriterGroups, but again an empty array */
+    ck_assert_uint_eq(config->connectionsSize, 1);
+    ck_assert_uint_eq(config->connections[0].writerGroupsSize, 0);
+    ck_assert_ptr_ne(config->connections[0].writerGroups, NULL);
+    ck_assert_uint_eq(config->connections[0].readerGroupsSize, 1);
+
+    UA_ExtensionObject_clear(&container);
+    UA_ByteString_clear(&savedConfiguration);
+} END_TEST
+
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+/* calloc is allowed to return NULL when zero elements are requested. Zephyr's
+ * k_calloc does this, as do many arena allocators. Emulate that behavior to
+ * ensure zero-length arrays never get mistaken for an allocation failure. */
+static void *
+callocFailingOnZero(size_t nelem, size_t elsize) {
+    if(nelem == 0 || elsize == 0)
+        return NULL;
+    return calloc(nelem, elsize);
+}
+
+START_TEST(ConfigurationWithStrictCalloc) {
+    UA_callocSingleton = callocFailingOnZero;
+
+    loadSubscriberOnlyConfiguration();
+
+    UA_ByteString savedConfiguration = UA_BYTESTRING_NULL;
+    lockServer(server);
+    UA_StatusCode retVal =
+        UA_PubSubManager_getEncodedPubSubConfiguration(server, &savedConfiguration);
+    unlockServer(server);
+
+    UA_callocSingleton = calloc;
+
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(savedConfiguration.length, 0);
+    UA_ByteString_clear(&savedConfiguration);
+} END_TEST
+#endif
+
 int main(void) {
     TCase *tc_pubsub_file_configuration = tcase_create("File Configuration");
     tcase_add_checked_fixture(tc_pubsub_file_configuration, setup, teardown);
     tcase_add_test(tc_pubsub_file_configuration, AddPublisherUsingBinaryFile);
     tcase_add_test(tc_pubsub_file_configuration, AddSubscriberUsingBinaryFile);
+    tcase_add_test(tc_pubsub_file_configuration, SaveSubscriberOnlyConfiguration);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_pubsub_file_configuration, ConfigurationWithStrictCalloc);
+#endif
 
     Suite *s = suite_create("PubSub file configuration");
     suite_add_tcase(s, tc_pubsub_file_configuration);
