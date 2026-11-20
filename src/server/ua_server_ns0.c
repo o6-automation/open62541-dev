@@ -378,7 +378,7 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                 ((server->endTime - el->dateTime_now(el)) / UA_DATETIME_SEC);
         }
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
         /* The application sets the reason in the ShutdownReason Variable */
         UA_ReadValueId rvi;
         UA_ReadValueId_init(&rvi);
@@ -450,7 +450,7 @@ readStatus(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
     return UA_copy(data, value->value.data, value->value.type);
 }
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
 static UA_StatusCode
 readServiceLevel(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                  const UA_NodeId *nodeId, void *nodeContext, UA_Boolean includeSourceTimeStamp,
@@ -602,7 +602,7 @@ readCurrentTime(UA_Server *server, const UA_NodeId *sessionId, void *sessionCont
     return UA_STATUSCODE_GOOD;
 }
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
 static UA_StatusCode
 readOperationLimits(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
                         const UA_NodeId *nodeid, void *nodeContext, UA_Boolean includeSourceTimeStamp,
@@ -685,7 +685,7 @@ readMinSamplingInterval(UA_Server *server, const UA_NodeId *sessionId, void *ses
 }
 #endif
 
-#if defined(UA_GENERATED_NAMESPACE_ZERO) && defined(UA_ENABLE_SUBSCRIPTIONS)
+#if !defined(UA_NAMESPACE_ZERO_MINIMAL) && defined(UA_ENABLE_SUBSCRIPTIONS)
 static UA_StatusCode
 resendData(UA_Server *server, const UA_NodeId *sessionId, void *sessionContext,
            const UA_NodeId *methodId, void *methodContext, const UA_NodeId *objectId,
@@ -812,7 +812,7 @@ readMonitoredItems(UA_Server *server, const UA_NodeId *sessionId, void *sessionC
     unlockServer(server);
     return UA_STATUSCODE_GOOD;
 }
-#endif /* UA_GENERATED_NAMESPACE_ZERO && UA_ENABLE_SUBSCRIPTIONS */
+#endif /* !UA_NAMESPACE_ZERO_MINIMAL && UA_ENABLE_SUBSCRIPTIONS */
 
 static UA_StatusCode
 writeNs0VariableArray(UA_Server *server, UA_UInt32 id, void *v,
@@ -1534,7 +1534,8 @@ connectNS0_dataSources(UA_Server *server) {
     retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_BUILDNUMBER), serverStatus);
     retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_BUILDINFO_BUILDDATE), serverStatus);
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO
+/* Generated and externally supplied namespaces can both provide these nodes. */
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
     /* SecondsTillShutdown */
     retVal |= setVariableNode_callbackValueSource(server, UA_NS0ID(SERVER_SERVERSTATUS_SECONDSTILLSHUTDOWN), serverStatus);
 
@@ -1596,7 +1597,7 @@ connectNS0_dataSources(UA_Server *server) {
     retVal |= setMethodNode_callback(server, UA_NS0ID(SERVER_RESENDDATA), resendData);
 #endif
 
-#endif /* UA_GENERATED_NAMESPACE_ZERO */
+#endif /* !UA_NAMESPACE_ZERO_MINIMAL */
 
     return retVal;
 }
