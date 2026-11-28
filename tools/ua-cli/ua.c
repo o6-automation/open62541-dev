@@ -999,8 +999,10 @@ main(int argc, char **argv) {
     }
 #endif
 
-    /* Accept all certificates without a trustlist */
-    cc.certificateVerification.clear(&cc.certificateVerification);
+    /* Accept all certificates without a trustlist. Without a client
+     * certificate, UA_ClientConfig_setDefault leaves the group empty. */
+    if(cc.certificateVerification.clear)
+        cc.certificateVerification.clear(&cc.certificateVerification);
     UA_CertificateGroup_AcceptAll(&cc.certificateVerification);
 
     /* Filter endpoints with the securitypolicy.
