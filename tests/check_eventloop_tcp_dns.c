@@ -10,6 +10,8 @@
 #include <string.h>
 
 #ifdef UA_ARCHITECTURE_WIN32
+#include "../arch/win32/eventloop_iocp.h"
+#define TestManager UA_ConnectionManagerIOCP
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #define newLoop UA_EventLoop_new_WIN32
@@ -18,6 +20,8 @@
 typedef SOCKET TestSocket;
 #define INVALID_TEST_SOCKET INVALID_SOCKET
 #else
+#include "../arch/posix/eventloop_posix.h"
+#define TestManager UA_POSIXConnectionManager
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -40,6 +44,7 @@ callback(UA_ConnectionManager *cm, uintptr_t id, void *application, void **conte
          UA_ConnectionState state, const UA_KeyValueMap *params, UA_ByteString msg) {
     (void)context; (void)params; (void)msg;
     Connection *c = (Connection*)application;
+    ck_assert(id != 0);
     if(c->id)
         ck_assert(c->id == id);
     c->id = id;
@@ -65,7 +70,7 @@ pump(UA_EventLoop *el, unsigned iterations) {
 
 /* Test both resolver orders without assuming localhost prefers either family.
  * Modes: IPv4, IPv6, refusal, immediate cancellation, pending cancellation,
- * shutdown while pending, literal IPv4/IPv6, and concurrent fallback. */
+ * shutdown while pending, literal IPv4/IPv6, concurrent fallback, and counter wraparound. */
 START_TEST(dnsFallback) {
     UA_EventLoop *el = newLoop(UA_Log_Stdout);
     ck_assert_ptr_nonnull(el);
@@ -102,7 +107,7 @@ START_TEST(dnsFallback) {
     a6.sin6_port = a4.sin_port;
     ck_assert_int_eq(bind(v6, (struct sockaddr*)&a6, sizeof(a6)), 0);
     int family = (_i == 1 || _i == 7) ? AF_INET6 : AF_INET;
-    if(_i == 8) {
+    if(_i >= 8) {
         struct addrinfo hints, *addresses = NULL;
         memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_UNSPEC;
@@ -131,6 +136,8 @@ START_TEST(dnsFallback) {
     UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "address"), &hostname, &UA_TYPES[UA_TYPES_STRING]);
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"), &port, &UA_TYPES[UA_TYPES_UINT16]);
+    if(_i == 9)
+        ((TestManager*)cm)->connectionIdCounter = UINTPTR_MAX - 1;
     Connection c = {0, 0, 0, 0, 0, false};
     c.cancel = (_i == 3);
     ck_assert_uint_eq(cm->openConnection(cm, &params, &c, NULL, callback), UA_STATUSCODE_GOOD);
@@ -150,21 +157,31 @@ START_TEST(dnsFallback) {
         /* Send through the ID originally returned by OPENING, after fallback. */
         TestSocket accepted = accept(family == AF_INET ? v4 : v6, NULL, NULL);
         ck_assert(accepted != INVALID_TEST_SOCKET);
-        if(_i == 8) {
+        if(_i >= 8) {
             /* Multiple records change sockets, then leave the tree in an order
              * unrelated to either their addresses or descriptor numbers. */
             Connection others[15];
             memset(others, 0, sizeof(others));
-            for(unsigned j = 0; j < 15; ++j)
+            for(unsigned j = 0; j < 15; ++j) {
+                /* Force another wrap with ID 1 still live: allocation must skip
+                 * both zero and the existing record. */
+                if(_i == 9 && j == 1)
+                    ((TestManager*)cm)->connectionIdCounter = UINTPTR_MAX;
                 ck_assert_uint_eq(cm->openConnection(cm, &params, &others[j], NULL,
                                                      callback), UA_STATUSCODE_GOOD);
+            }
             for(unsigned j = 0; j < 15; ++j) {
                 for(unsigned n = 0; n < 1000 && !others[j].established && !others[j].closing; ++n)
                     pump(el, 1);
                 ck_assert_uint_eq(others[j].opening, 1);
                 ck_assert_uint_eq(others[j].established, 1);
                 ck_assert_uint_eq(others[j].closing, 0);
-                ck_assert(others[j].id != c.id);
+                if(_i == 9) {
+                    ck_assert(c.id == UINTPTR_MAX);
+                    ck_assert(others[j].id == j + 1);
+                } else {
+                    ck_assert(others[j].id > (j ? others[j - 1].id : c.id));
+                }
                 for(unsigned k = 0; k < j; ++k)
                     ck_assert(others[j].id != others[k].id);
             }
@@ -177,6 +194,21 @@ START_TEST(dnsFallback) {
                 ck_assert_uint_eq(others[j].closing, 1);
                 ck_assert_uint_eq(cm->closeConnection(cm, others[j].id), UA_STATUSCODE_BADNOTFOUND);
             }
+            /* A newly allocated connection must not revive a closed ID. */
+            Connection replacement = {0, 0, 0, 0, 0, false};
+            ck_assert_uint_eq(cm->openConnection(cm, &params, &replacement, NULL,
+                                                 callback), UA_STATUSCODE_GOOD);
+            for(unsigned n = 0; n < 1000 && !replacement.established && !replacement.closing; ++n)
+                pump(el, 1);
+            ck_assert_uint_eq(replacement.established, 1);
+            ck_assert(replacement.id > others[14].id);
+            for(unsigned j = 0; j < 15; ++j)
+                ck_assert_uint_eq(cm->closeConnection(cm, others[j].id), UA_STATUSCODE_BADNOTFOUND);
+            ck_assert_uint_eq(replacement.closing, 0);
+            ck_assert_uint_eq(cm->closeConnection(cm, replacement.id), UA_STATUSCODE_GOOD);
+            for(unsigned n = 0; n < 1000 && !replacement.closing; ++n)
+                pump(el, 1);
+            ck_assert_uint_eq(replacement.closing, 1);
         }
         UA_ByteString message = UA_BYTESTRING_NULL;
         ck_assert_uint_eq(cm->allocNetworkBuffer(cm, c.id, &message, 4), UA_STATUSCODE_GOOD);
@@ -222,7 +254,7 @@ int main(void) {
     Suite *suite = suite_create("TCP DNS fallback");
     TCase *tc = tcase_create("dual stack");
     tcase_set_timeout(tc, 20);
-    tcase_add_loop_test(tc, dnsFallback, 0, 9);
+    tcase_add_loop_test(tc, dnsFallback, 0, 10);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_run_all(runner, CK_NORMAL);

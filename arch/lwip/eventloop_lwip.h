@@ -221,15 +221,16 @@ struct UA_RegisteredFD {
 
     ZIP_ENTRY(UA_RegisteredFD) zipPointers; /* Register FD in the EventSource */
     UA_FD fd;
+    uintptr_t connectionId; /* Stable even when TCP replaces the socket. */
     short listenEvents; /* UA_FDEVENT_IN | UA_FDEVENT_OUT*/
 
     UA_EventSource *es; /* Backpointer to the EventSource */
     UA_FDCallback eventSourceCB;
 };
 
-enum ZIP_CMP cmpFD(const UA_FD *a, const UA_FD *b);
+enum ZIP_CMP cmpConnectionId(const uintptr_t *a, const uintptr_t *b);
 typedef ZIP_HEAD(UA_FDTree, UA_RegisteredFD) UA_FDTree;
-ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, UA_FD, fd, cmpFD)
+ZIP_FUNCTIONS(UA_FDTree, UA_RegisteredFD, zipPointers, uintptr_t, connectionId, cmpConnectionId)
 
 /* All ConnectionManager in the LWIP EventLoop can be cast to
  * UA_ConnectionManagerLWIP. They carry a sorted tree of their open
@@ -244,6 +245,7 @@ typedef struct {
     /* Sorted tree of the FDs */
     size_t fdsSize;
     UA_FDTree fds;
+    uintptr_t connectionIdCounter;
 } UA_LWIPConnectionManager;
 
 typedef struct {

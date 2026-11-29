@@ -48,8 +48,6 @@ typedef struct TCP_FD {
     void *context;
 } TCP_FD;
 
-#include "../common/eventloop_tcp_tree.h"
-
 static void TCP_clearCandidates(TCP_FD *conn);
 static UA_Boolean TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn);
 
@@ -251,12 +249,12 @@ TCP_delayedClose(void *application, void *context) {
     UA_EventLoopPOSIX_deregisterFD(el, &conn->rfd);
 
     /* Deregister internally */
-    TCP_removeConnection(&pcm->fds, &conn->rfd);
+    ZIP_REMOVE(UA_FDTree, &pcm->fds, &conn->rfd);
     UA_assert(pcm->fdsSize > 0);
     pcm->fdsSize--;
 
     /* Signal closing to the application */
-    conn->applicationCB(cm, (uintptr_t)conn,
+    conn->applicationCB(cm, conn->rfd.connectionId,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_CLOSING,
                         &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -349,7 +347,7 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
         UA_EventLoopPOSIX_modifyFD(el, &conn->rfd);
 
         /* A new socket has opened. Signal it to the application. */
-        conn->applicationCB(cm, (uintptr_t)conn,
+        conn->applicationCB(cm, conn->rfd.connectionId,
                             conn->application, &conn->context,
                             UA_CONNECTIONSTATE_ESTABLISHED,
                             &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -391,7 +389,7 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
 
     /* Callback to the application layer */
     response.length = (size_t)ret; /* Set the length of the received buffer */
-    conn->applicationCB(cm, (uintptr_t)conn,
+    conn->applicationCB(cm, conn->rfd.connectionId,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_ESTABLISHED,
                         &UA_KEYVALUEMAP_NULL, response);
@@ -429,12 +427,12 @@ removeListenSockets(void *application, UA_RegisteredFD *rfd) {
         UA_EventLoopPOSIX_deregisterFD(el, rfd);
 
         /* Deregister internally */
-        TCP_removeConnection(&pcm->fds, rfd);
+        ZIP_REMOVE(UA_FDTree, &pcm->fds, rfd);
         UA_assert(pcm->fdsSize > 0);
         pcm->fdsSize--;
 
         /* Signal closing to the application */
-        fd->applicationCB(&pcm->cm, (uintptr_t)fd,
+        fd->applicationCB(&pcm->cm, fd->rfd.connectionId,
                           fd->application, &fd->context,
                           UA_CONNECTIONSTATE_BLOCKING,
                           &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -560,7 +558,12 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     }
 
     /* Register internally in the EventSource */
-    TCP_insertConnection(&pcm->fds, &newConn->rfd);
+    /* Zero is reserved; skip live IDs if the counter wraps. */
+    do {
+        newConn->rfd.connectionId = ++pcm->connectionIdCounter;
+    } while(!newConn->rfd.connectionId ||
+            ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
+    ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
     /* Verify whether the maximum socket limit has been exceeded.
@@ -585,7 +588,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     kvm.map = &kvp;
 
     /* The socket has opened. Signal it to the application. */
-    newConn->applicationCB(cm, (uintptr_t)newConn,
+    newConn->applicationCB(cm, newConn->rfd.connectionId,
                            newConn->application, &newConn->context,
                            UA_CONNECTIONSTATE_ESTABLISHED,
                            &kvm, UA_BYTESTRING_NULL);
@@ -781,7 +784,12 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
     }
 
     /* Register internally */
-    TCP_insertConnection(&pcm->fds, &newConn->rfd);
+    /* Zero is reserved; skip live IDs if the counter wraps. */
+    do {
+        newConn->rfd.connectionId = ++pcm->connectionIdCounter;
+    } while(!newConn->rfd.connectionId ||
+            ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
+    ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
     /* Set up the callback parameters */
@@ -795,7 +803,7 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
 
     if(el->maxSocketsLimitReached) {
         /* Announce the reopening of the listen-socket in the application */
-        connectionCallback(&pcm->cm, (uintptr_t)newConn,
+        connectionCallback(&pcm->cm, newConn->rfd.connectionId,
                            application, &newConn->context,
                            UA_CONNECTIONSTATE_REOPENING,
                            &paramMap, UA_BYTESTRING_NULL);
@@ -803,7 +811,7 @@ TCP_registerListenSocket(UA_POSIXConnectionManager *pcm, struct addrinfo *ai,
     }
 
     /* Announce the listen-socket in the application */
-    connectionCallback(&pcm->cm, (uintptr_t)newConn,
+    connectionCallback(&pcm->cm, newConn->rfd.connectionId,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_ESTABLISHED,
                        &paramMap, UA_BYTESTRING_NULL);
@@ -902,7 +910,7 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX *)cm->eventSource.eventLoop;
     UA_LOCK(&el->elMutex);
 
-    TCP_FD *conn = (TCP_FD*)TCP_findConnection(&pcm->fds, connectionId);
+    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "TCP\t| Cannot close TCP connection %u - not found",
@@ -924,7 +932,7 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX*)cm->eventSource.eventLoop;
     (void)el;
     UA_LOCK(&el->elMutex);
-    TCP_FD *conn = (TCP_FD*)TCP_findConnection(&pcm->fds, connectionId);
+    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     UA_FD socket = conn ? conn->rfd.fd : UA_INVALID_FD;
     UA_UNLOCK(&el->elMutex);
     if(socket == UA_INVALID_FD) {
@@ -1153,7 +1161,12 @@ TCP_openActiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *p
     }
 
     /* Register internally in the EventSource */
-    TCP_insertConnection(&pcm->fds, &newConn->rfd);
+    /* Zero is reserved; skip live IDs if the counter wraps. */
+    do {
+        newConn->rfd.connectionId = ++pcm->connectionIdCounter;
+    } while(!newConn->rfd.connectionId ||
+            ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
+    ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
     UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
@@ -1161,7 +1174,7 @@ TCP_openActiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *p
                 (unsigned)newSock, hostname, portStr);
 
     /* Signal the new connection to the application as asynchronously opening */
-    connectionCallback(&pcm->cm, (uintptr_t)newConn,
+    connectionCallback(&pcm->cm, newConn->rfd.connectionId,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_OPENING, &UA_KEYVALUEMAP_NULL,
                        UA_BYTESTRING_NULL);

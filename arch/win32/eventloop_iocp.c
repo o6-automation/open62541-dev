@@ -167,7 +167,7 @@ UA_EventLoopWIN32_processDelayed(UA_EventLoopWIN32 *el) {
 /*****************/
 
 enum ZIP_CMP
-UA_IOCP_compareSocket(const SOCKET *a, const SOCKET *b) {
+UA_IOCP_compareSocket(const uintptr_t *a, const uintptr_t *b) {
     if(*a == *b)
         return ZIP_CMP_EQ;
     return (*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE;
@@ -851,9 +851,8 @@ UA_IOCP_freeNetworkBuffer(UA_ConnectionManager *cm,
 UA_RegisteredSocketIOCP *
 UA_IOCP_findSocket(UA_ConnectionManagerIOCP *manager,
                    uintptr_t connectionId) {
-    SOCKET socket = (SOCKET)connectionId;
     UA_RegisteredSocketIOCP *registeredSocket =
-        ZIP_FIND(UA_IOCPSocketTree, &manager->sockets, &socket);
+        ZIP_FIND(UA_IOCPSocketTree, &manager->sockets, &connectionId);
     if(registeredSocket &&
        registeredSocket->state != UA_IOCP_SOCKET_CLOSING)
         return registeredSocket;
@@ -870,8 +869,15 @@ UA_IOCP_insertSocket(UA_ConnectionManagerIOCP *manager,
     registeredSocket->source.owner = registeredSocket;
     registeredSocket->manager = manager;
     registeredSocket->socket = socket;
-    registeredSocket->connectionId = (state == UA_IOCP_SOCKET_UDP_READY) ?
-        socket : (SOCKET)(uintptr_t)registeredSocket;
+    if(state == UA_IOCP_SOCKET_UDP_READY) {
+        registeredSocket->connectionId = (uintptr_t)socket;
+    } else {
+        do {
+            registeredSocket->connectionId = ++manager->connectionIdCounter;
+        } while(!registeredSocket->connectionId ||
+                ZIP_FIND(UA_IOCPSocketTree, &manager->sockets,
+                         &registeredSocket->connectionId));
+    }
     registeredSocket->state = state;
     registeredSocket->callback = callback;
     registeredSocket->application = application;

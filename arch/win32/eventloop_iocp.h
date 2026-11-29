@@ -98,7 +98,7 @@ struct UA_RegisteredSocketIOCP {
 
     UA_ConnectionManagerIOCP *manager;
     SOCKET socket;
-    SOCKET connectionId; /* Stable across TCP candidate sockets. */
+    uintptr_t connectionId; /* Stable across TCP candidate sockets. */
     UA_IOCPSocketState state;
 
     UA_ConnectionManager_connectionCallback callback;
@@ -112,13 +112,13 @@ struct UA_RegisteredSocketIOCP {
 };
 
 enum ZIP_CMP
-UA_IOCP_compareSocket(const SOCKET *a, const SOCKET *b);
+UA_IOCP_compareSocket(const uintptr_t *a, const uintptr_t *b);
 
 typedef ZIP_HEAD(UA_IOCPSocketTree, UA_RegisteredSocketIOCP)
     UA_IOCPSocketTree;
 
 ZIP_FUNCTIONS(UA_IOCPSocketTree, UA_RegisteredSocketIOCP, treeEntry,
-              SOCKET, connectionId, UA_IOCP_compareSocket)
+              uintptr_t, connectionId, UA_IOCP_compareSocket)
 
 typedef struct UA_IOCPSendBuffer {
     struct UA_IOCPSendBuffer *next;
@@ -142,6 +142,7 @@ struct UA_ConnectionManagerIOCP {
     UA_EventLoopWIN32 *eventLoop;
 
     UA_IOCPSocketTree sockets;
+    uintptr_t connectionIdCounter;
     size_t socketCount;
     size_t connectionCount;
     size_t maxConnections;

@@ -836,6 +836,7 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
     }
 
     /* Register internally in the EventSource */
+    newudpfd->rfd.connectionId = (uintptr_t)newudpfd->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newudpfd->rfd);
     pcm->fdsSize++;
 
@@ -926,10 +927,9 @@ static UA_StatusCode
 UDP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_POSIXConnectionManager *pcm = (UA_POSIXConnectionManager*)cm;
     UA_EventLoopPOSIX *el = (UA_EventLoopPOSIX *)cm->eventSource.eventLoop;
-    UA_FD fd = (UA_FD)connectionId;
 
     UA_LOCK(&el->elMutex);
-    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UA_RegisteredFD *rfd = ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!rfd) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Cannot close UDP connection %u - not found",
@@ -952,8 +952,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOCK(&el->elMutex);
 
     /* Look up the registered UDP socket */
-    UA_FD fd = (UA_FD)connectionId;
-    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    UDP_FD *conn = (UDP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_UNLOCK(&el->elMutex);
         UA_EventLoopPOSIX_freeNetworkBuffer(cm, connectionId, buf);
@@ -1145,6 +1144,7 @@ UDP_openSendConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *par
     }
 
     /* Register internally in the EventSource */
+    conn->rfd.connectionId = (uintptr_t)conn->rfd.fd;
     ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
     pcm->fdsSize++;
 
