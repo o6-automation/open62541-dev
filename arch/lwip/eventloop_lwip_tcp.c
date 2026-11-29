@@ -110,15 +110,17 @@ TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error)
 
 #if TCP_HAS_DNS
 static UA_FD
-TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
-    while(conn->currentAddress) {
+TCP_tryNextAddress(TCP_FD *conn, UA_Boolean validate) {
+    /* A retained candidate is the previous attempt; NULL starts the list. */
+    for(conn->currentAddress = conn->currentAddress ?
+            conn->currentAddress->ai_next : conn->addresses;
+        conn->currentAddress; conn->currentAddress = conn->currentAddress->ai_next) {
         struct addrinfo *ai = conn->currentAddress;
         UA_FD fd = UA_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if(fd == UA_INVALID_FD) {
             int error = UA_ERRNO;
             UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
                               UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen, 0, error);
-            conn->currentAddress = ai->ai_next;
             continue;
         }
         UA_StatusCode res = UA_EventLoopLWIP_setNonBlocking(fd);
@@ -139,7 +141,6 @@ TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
                           UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen,
                           (uintptr_t)fd, error);
         UA_close(fd);
-        conn->currentAddress = ai->ai_next;
     }
     if(!validate)
         UA_LOG_WARNING(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
@@ -159,8 +160,7 @@ TCP_retry(void *application, void *context) {
     UA_LOCK(&el->elMutex);
     conn->rfd.dc.callback = NULL;
 #if TCP_HAS_DNS
-    conn->currentAddress = conn->currentAddress->ai_next;
-    UA_FD fd = TCP_nextSocket(conn, false);
+    UA_FD fd = TCP_tryNextAddress(conn, false);
     if(fd != UA_INVALID_FD) {
         UA_EventLoopLWIP_deregisterFD(el, &conn->rfd);
         UA_close(conn->rfd.fd);
@@ -1009,8 +1009,8 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     }
     newConn->rfd.connectionId = connectionId;
     newConn->rfd.es = &pcm->cm.eventSource;
-    newConn->addresses = newConn->currentAddress = info;
-    UA_FD newSock = TCP_nextSocket(newConn, validate);
+    newConn->addresses = info;
+    UA_FD newSock = TCP_tryNextAddress(newConn, validate);
     if(newSock == UA_INVALID_FD || validate) {
         TCP_clearCandidates(newConn);
         UA_free(newConn);

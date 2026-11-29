@@ -1043,7 +1043,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 static UA_StatusCode
 registerSocketAndDestinationForSend(const UA_KeyValueMap *params,
                                     const char *hostname, struct addrinfo *info,
-                                    int error, UDP_FD *ufd, UA_FD *sock,
+                                    UDP_FD *ufd, UA_FD *sock,
                                     const UA_Logger *logger) {
     UA_FD newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
     *sock = newSock;
@@ -1150,10 +1150,16 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
 
     /* Create a socket and register the destination address from the provided parameters */
     UA_FD newSock = UA_INVALID_FD;
-    UA_StatusCode res =
-        registerSocketAndDestinationForSend(params, hostname, info,
-                                            error, conn, &newSock,
-                                            el->eventLoop.logger);
+    UA_StatusCode res = UA_STATUSCODE_BADCONNECTIONREJECTED;
+    /* Only local setup failures select another destination. Sending a datagram
+     * never retries on another address because delivery cannot be inferred. */
+    for(struct addrinfo *ai = info; ai; ai = ai->ai_next) {
+        res = registerSocketAndDestinationForSend(params, hostname, ai,
+                                                  conn, &newSock,
+                                                  el->eventLoop.logger);
+        if(res == UA_STATUSCODE_GOOD)
+            break;
+    }
 #if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
     UA_freeaddrinfo(info);
 #else

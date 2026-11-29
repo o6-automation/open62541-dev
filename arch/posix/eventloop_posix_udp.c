@@ -1024,7 +1024,7 @@ UDP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 static UA_StatusCode
 registerSocketAndDestinationForSend(const UA_KeyValueMap *params,
                                     const char *hostname, struct addrinfo *info,
-                                    int error, UDP_FD *ufd, UA_FD *sock,
+                                    UDP_FD *ufd, UA_FD *sock,
                                     const UA_Logger *logger, UA_Boolean validate) {
     UA_RESET_ERRNO;
     UA_FD newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
@@ -1096,10 +1096,16 @@ UDP_openSendConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *par
     /* Create a socket and register the destination address from the provided parameters */
     UA_RESET_ERRNO;
     UA_FD newSock = UA_INVALID_FD;
-    UA_StatusCode res =
-        registerSocketAndDestinationForSend(params, hostname, info,
-                                            error, conn, &newSock,
-                                            el->eventLoop.logger, validate);
+    UA_StatusCode res = UA_STATUSCODE_BADCONNECTIONREJECTED;
+    /* Only local setup failures select another destination. Sending a datagram
+     * never retries on another address because delivery cannot be inferred. */
+    for(struct addrinfo *ai = info; ai; ai = ai->ai_next) {
+        res = registerSocketAndDestinationForSend(params, hostname, ai,
+                                                  conn, &newSock,
+                                                  el->eventLoop.logger, validate);
+        if(res == UA_STATUSCODE_GOOD)
+            break;
+    }
     UA_freeaddrinfo(info);
     if(validate && res == UA_STATUSCODE_GOOD) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
