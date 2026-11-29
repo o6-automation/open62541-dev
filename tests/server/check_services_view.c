@@ -871,6 +871,86 @@ START_TEST(View_BrowseBothDirections_includesInverse) {
 }
 END_TEST
 
+/* Browse looks up every target to describe it. The TypeDefinition field needs
+ * only the forward HasTypeDefinition reference of an Object or Variable, so a
+ * Nodestore that builds nodes from the selection does not have to add the
+ * inverse references of a type target (one per instance). */
+static const UA_Node *
+(*originalGetNodeFromPtr)(UA_Nodestore *ns, UA_NodePointer ptr,
+                          UA_UInt32 attributeMask,
+                          UA_ReferenceTypeSet references,
+                          UA_BrowseDirection referenceDirections);
+static size_t targetLookups;
+static size_t inverseOrSubtypeLookups;
+
+static const UA_Node *
+recordSelectionGetNodeFromPtr(UA_Nodestore *ns, UA_NodePointer ptr,
+                              UA_UInt32 attributeMask,
+                              UA_ReferenceTypeSet references,
+                              UA_BrowseDirection referenceDirections) {
+    if(UA_ReferenceTypeSet_contains(&references,
+                                    UA_REFERENCETYPEINDEX_HASTYPEDEFINITION)) {
+        targetLookups++;
+        if(referenceDirections != UA_BROWSEDIRECTION_FORWARD ||
+           UA_ReferenceTypeSet_contains(&references,
+                                        UA_REFERENCETYPEINDEX_HASSUBTYPE))
+            inverseOrSubtypeLookups++;
+    }
+    return originalGetNodeFromPtr(ns, ptr, attributeMask, references,
+                                  referenceDirections);
+}
+
+START_TEST(Service_Browse_TargetTypeDefinitionForwardOnly) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert_ptr_nonnull(server);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    originalGetNodeFromPtr = ns->getNodeFromPtr;
+    ns->getNodeFromPtr = recordSelectionGetNodeFromPtr;
+    targetLookups = 0;
+    inverseOrSubtypeLookups = 0;
+
+    /* Object targets keep their TypeDefinition */
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.resultMask = UA_BROWSERESULTMASK_ALL;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    UA_Boolean sawServer = false;
+    UA_NodeId serverId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId serverTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVERTYPE);
+    for(size_t i = 0; i < br.referencesSize; i++) {
+        if(!UA_NodeId_equal(&br.references[i].nodeId.nodeId, &serverId))
+            continue;
+        sawServer = true;
+        ck_assert(UA_NodeId_equal(&br.references[i].typeDefinition.nodeId,
+                                  &serverTypeId));
+    }
+    ck_assert(sawServer);
+    UA_BrowseResult_clear(&br);
+
+    /* Type targets have no TypeDefinition */
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_BASEVARIABLETYPE);
+    bd.referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    bd.resultMask = UA_BROWSERESULTMASK_ALL;
+    br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_ge(br.referencesSize, 1);
+    for(size_t i = 0; i < br.referencesSize; i++)
+        ck_assert(UA_NodeId_isNull(&br.references[i].typeDefinition.nodeId));
+    UA_BrowseResult_clear(&br);
+
+    ck_assert_uint_gt(targetLookups, 0);
+    ck_assert_uint_eq(inverseOrSubtypeLookups, 0);
+
+    ns->getNodeFromPtr = originalGetNodeFromPtr;
+    UA_Server_delete(server);
+} END_TEST
+
 /* ==== Service_Browse / Service_RegisterNodes / Service_UnregisterNodes
  *      guard branches (the public-OPC-UA-binary-protocol entry points) ==== */
 
@@ -1175,6 +1255,7 @@ static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     tcase_add_test(tc_browse, Service_Browse_EmptyRefType);
     tcase_add_test(tc_browse, Service_Browse_InvalidRefTypeId);
     tcase_add_test(tc_browse, Service_Browse_NonReferenceTypeAsRefType);
+    tcase_add_test(tc_browse, Service_Browse_TargetTypeDefinitionForwardOnly);
     suite_add_tcase(s, tc_browse);
 
     /* Additional view-service edge cases for src/server/ua_services_view.c.

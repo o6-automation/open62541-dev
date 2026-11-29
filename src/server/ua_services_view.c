@@ -665,13 +665,14 @@ browseReferencTargetCallback(void *context, UA_ReferenceTarget *t) {
         return NULL;
 
     /* Include references only for figuring out the TypeDefinition within
-     * addReferenceDescription. */
+     * addReferenceDescription. That is the forward HasTypeDefinition of an
+     * Object or Variable. The inverse direction would add one reference per
+     * instance when the target is a type node. */
     UA_BrowseDirection direction = UA_BROWSEDIRECTION_INVALID;
     UA_ReferenceTypeSet refs = UA_REFERENCETYPESET_NONE;
     if(bd->resultMask & UA_BROWSERESULTMASK_TYPEDEFINITION) {
-        direction = UA_BROWSEDIRECTION_BOTH;
+        direction = UA_BROWSEDIRECTION_FORWARD;
         UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASTYPEDEFINITION);
-        UA_ReferenceTypeSet_add(&refs, UA_REFERENCETYPEINDEX_HASSUBTYPE);
     }
     
     /* Get the node */
