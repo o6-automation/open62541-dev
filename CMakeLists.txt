@@ -1224,7 +1224,6 @@ elseif(UA_ARCHITECTURE_POSIX OR UA_ENABLE_AMALGAMATION)
     if(UA_ENABLE_AMALGAMATION)
         list(APPEND plugin_sources
              ${PROJECT_SOURCE_DIR}/arch/win32/eventloop_iocp.h
-             ${PROJECT_SOURCE_DIR}/arch/common/eventloop_tcp_log.h
              ${PROJECT_SOURCE_DIR}/arch/win32/eventloop_iocp.c
              ${PROJECT_SOURCE_DIR}/arch/win32/eventloop_iocp_tcp.c
              ${PROJECT_SOURCE_DIR}/arch/win32/eventloop_iocp_udp.c

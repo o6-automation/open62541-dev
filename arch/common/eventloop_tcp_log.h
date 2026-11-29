@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef UA_EVENTLOOP_TCP_LOG_INCLUDED
-#define UA_EVENTLOOP_TCP_LOG_INCLUDED
+#ifndef UA_EVENTLOOP_TCP_LOG_H_
+#define UA_EVENTLOOP_TCP_LOG_H_
 
 #include <inttypes.h>
 
@@ -47,4 +47,4 @@ UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
     }
 }
 
-#endif /* UA_EVENTLOOP_TCP_LOG_INCLUDED */
+#endif /* UA_EVENTLOOP_TCP_LOG_H_ */

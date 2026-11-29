@@ -179,7 +179,7 @@ notifyClosing(UA_RegisteredSocketIOCP *rs) {
     rs->closingCallbackSent = true;
     UA_LOG_INFO(rs->manager->eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                 "TCP %" PRIuPTR " | Connection closed", rs->connectionId);
-    rs->callback(&rs->manager->cm, (uintptr_t)rs->connectionId,
+    rs->callback(&rs->manager->cm, rs->connectionId,
                  rs->application, &rs->context,
                  UA_CONNECTIONSTATE_CLOSING,
                  &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -385,7 +385,7 @@ reportRemoteAddress(UA_TCPConnectionIOCP *connection,
     UA_Variant_setScalar(&pair.value, &remote, &UA_TYPES[UA_TYPES_STRING]);
     UA_KeyValueMap params = {1, &pair};
     rs->callbackOpened = true;
-    rs->callback(&rs->manager->cm, (uintptr_t)rs->connectionId,
+    rs->callback(&rs->manager->cm, rs->connectionId,
                  rs->application, &rs->context, state,
                  &params, UA_BYTESTRING_NULL);
 }
@@ -421,7 +421,7 @@ receiveCompletion(UA_IOCPOperation *operation, DWORD bytes, DWORD error) {
                  operation->owner->connectionId, (unsigned long)bytes);
     UA_ByteString message = {bytes, connection->input.receive.buffer.data};
     operation->owner->callback(&operation->owner->manager->cm,
-                               (uintptr_t)operation->owner->connectionId,
+                               operation->owner->connectionId,
                                operation->owner->application,
                                &operation->owner->context,
                                UA_CONNECTIONSTATE_ESTABLISHED,
@@ -920,7 +920,7 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
                          &UA_TYPES[UA_TYPES_UINT16]);
     UA_KeyValueMap callbackParams = {2, pairs};
     listener->registeredSocket.callbackOpened = true;
-    callback(&manager->base.cm, (uintptr_t)listener->registeredSocket.connectionId, application,
+    callback(&manager->base.cm, listener->registeredSocket.connectionId, application,
              &listener->registeredSocket.context,
              UA_CONNECTIONSTATE_ESTABLISHED,
              &callbackParams, UA_BYTESTRING_NULL);
@@ -1076,7 +1076,7 @@ openActive(UA_TCPConnectionManagerIOCP *manager,
                     strchr(hostname, ':') ? "[" : "", hostname,
                     strchr(hostname, ':') ? "]" : "", portString);
         connection->registeredSocket.callbackOpened = true;
-        callback(&manager->base.cm, (uintptr_t)connection->registeredSocket.connectionId, application,
+        callback(&manager->base.cm, connection->registeredSocket.connectionId, application,
                  &connection->registeredSocket.context,
                  UA_CONNECTIONSTATE_OPENING,
                  &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);

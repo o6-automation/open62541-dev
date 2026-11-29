@@ -51,16 +51,13 @@ typedef struct TCP_FD {
     UA_RegisteredFD rfd;
 #if TCP_HAS_DNS
     struct addrinfo *addresses;
-    struct addrinfo *nextAddress;
+    struct addrinfo *currentAddress; /* Retained until this attempt completes. */
 #endif
 
     UA_ConnectionManager_connectionCallback applicationCB;
     void *application;
     void *context;
 } TCP_FD;
-
-static void TCP_clearCandidates(TCP_FD *conn);
-static UA_Boolean TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn);
 
 static void
 TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn);
@@ -81,7 +78,7 @@ TCP_clearCandidates(TCP_FD *conn) {
 #if TCP_HAS_DNS
     if(conn->addresses)
         UA_freeaddrinfo(conn->addresses);
-    conn->addresses = conn->nextAddress = NULL;
+    conn->addresses = conn->currentAddress = NULL;
 #else
     (void)conn;
 #endif
@@ -90,9 +87,7 @@ TCP_clearCandidates(TCP_FD *conn) {
 static void
 TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error) {
 #if TCP_HAS_DNS
-    struct addrinfo *ai = conn->addresses;
-    while(ai && ai->ai_next != conn->nextAddress)
-        ai = ai->ai_next;
+    struct addrinfo *ai = conn->currentAddress;
     if(ai) {
         UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
                           level, action, ai->ai_addr, ai->ai_addrlen,
@@ -117,14 +112,14 @@ TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error)
 #if TCP_HAS_DNS
 static UA_FD
 TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
-    while(conn->nextAddress) {
-        struct addrinfo *ai = conn->nextAddress;
-        conn->nextAddress = ai->ai_next;
+    while(conn->currentAddress) {
+        struct addrinfo *ai = conn->currentAddress;
         UA_FD fd = UA_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if(fd == UA_INVALID_FD) {
             int error = UA_ERRNO;
             UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
                               UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen, 0, error);
+            conn->currentAddress = ai->ai_next;
             continue;
         }
         UA_StatusCode res = UA_EventLoopLWIP_setNonBlocking(fd);
@@ -145,6 +140,7 @@ TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
                           UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen,
                           (uintptr_t)fd, error);
         UA_close(fd);
+        conn->currentAddress = ai->ai_next;
     }
     if(!validate)
         UA_LOG_WARNING(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
@@ -164,6 +160,7 @@ TCP_retry(void *application, void *context) {
     UA_LOCK(&el->elMutex);
     conn->rfd.dc.callback = NULL;
 #if TCP_HAS_DNS
+    conn->currentAddress = conn->currentAddress->ai_next;
     UA_FD fd = TCP_nextSocket(conn, false);
     if(fd != UA_INVALID_FD) {
         UA_EventLoopLWIP_deregisterFD(el, &conn->rfd);
@@ -185,7 +182,7 @@ TCP_retry(void *application, void *context) {
 static UA_Boolean
 TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
 #if TCP_HAS_DNS
-    if(conn->nextAddress && !conn->rfd.dc.callback) {
+    if(conn->currentAddress && conn->currentAddress->ai_next && !conn->rfd.dc.callback) {
         UA_EventLoop *el = cm->eventSource.eventLoop;
         conn->rfd.dc.callback = TCP_retry;
         conn->rfd.dc.application = cm;
@@ -1023,7 +1020,7 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     }
     newConn->rfd.connectionId = connectionId;
     newConn->rfd.es = &pcm->cm.eventSource;
-    newConn->addresses = newConn->nextAddress = info;
+    newConn->addresses = newConn->currentAddress = info;
     UA_FD newSock = TCP_nextSocket(newConn, validate);
     if(newSock == UA_INVALID_FD || validate) {
         TCP_clearCandidates(newConn);
@@ -1098,7 +1095,6 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     /* Register internally in the EventSource */
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
-
 
     /* Signal the new connection to the application as asynchronously opening */
     UA_UNLOCK(&el->elMutex);

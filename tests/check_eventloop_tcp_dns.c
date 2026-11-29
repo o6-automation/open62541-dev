@@ -3,8 +3,6 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include <open62541/plugin/eventloop.h>
-#include <open62541/plugin/log_stdout.h>
-#include "testing_clock.h"
 #include <check.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,7 +118,6 @@ static void
 pump(UA_EventLoop *el, unsigned iterations) {
     for(unsigned i = 0; i < iterations; ++i) {
         el->run(el, 1);
-        UA_fakeSleep(10);
     }
 }
 
@@ -132,7 +129,6 @@ START_TEST(dnsFallback) {
     UA_Logger logger = {captureLog, &capture, NULL};
     UA_EventLoop *el = newLoop(&logger);
     ck_assert_ptr_nonnull(el);
-    el->dateTime_nowMonotonic = UA_DateTime_now_fake;
     UA_ConnectionManager *cm = newTCP(UA_STRING("tcp"));
     ck_assert_ptr_nonnull(cm);
     ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);

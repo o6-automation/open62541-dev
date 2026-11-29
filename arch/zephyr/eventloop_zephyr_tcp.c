@@ -36,22 +36,15 @@ static UA_KeyValueRestriction tcpConnectionParams[TCP_PARAMETERSSIZE] = {
     {{0, UA_STRING_STATIC("reuse")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false}
 };
 
-#define TCP_HAS_DNS 1
-
 typedef struct TCP_FD {
     UA_RegisteredFD rfd;
-#if TCP_HAS_DNS
     UA_addrinfo *addresses;
-    UA_addrinfo *nextAddress;
-#endif
+    UA_addrinfo *currentAddress; /* Retained until this attempt completes. */
 
     UA_ConnectionManager_connectionCallback applicationCB;
     void *application;
     void *context;
 } TCP_FD;
-
-static void TCP_clearCandidates(TCP_FD *conn);
-static UA_Boolean TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn);
 
 static void
 TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn);
@@ -69,46 +62,30 @@ TCP_setNoNagle(UA_fd sockfd) {
 /* Candidate ownership belongs to the logical connection, not a socket. */
 static void
 TCP_clearCandidates(TCP_FD *conn) {
-#if TCP_HAS_DNS
     if(conn->addresses)
         UA_freeaddrinfo(conn->addresses);
-    conn->addresses = conn->nextAddress = NULL;
-#endif
+    conn->addresses = conn->currentAddress = NULL;
 }
 
 static void
 TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error) {
-#if TCP_HAS_DNS
-    UA_addrinfo *ai = conn->addresses;
-    while(ai && ai->ai_next != conn->nextAddress)
-        ai = ai->ai_next;
-    if(ai) {
-        UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
-                          level, action, ai->ai_addr, ai->ai_addrlen,
-                          (uintptr_t)conn->rfd.fd, error);
-        return;
-    }
-#endif
-    if(error)
-        UA_LOG_DEBUG(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP %" PRIuPTR " | Connection attempt failed: %s (%d)",
-                     conn->rfd.connectionId, strerror(error), error);
-    else
-        UA_LOG_INFO(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %" PRIuPTR " | %s", conn->rfd.connectionId, action);
+    UA_addrinfo *ai = conn->currentAddress;
+    UA_assert(ai);
+    UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                      level, action, ai->ai_addr, ai->ai_addrlen,
+                      (uintptr_t)conn->rfd.fd, error);
 }
 
-#if TCP_HAS_DNS
 static UA_fd
 TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
-    while(conn->nextAddress) {
-        UA_addrinfo *ai = conn->nextAddress;
-        conn->nextAddress = ai->ai_next;
+    while(conn->currentAddress) {
+        UA_addrinfo *ai = conn->currentAddress;
         UA_fd fd = UA_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if(fd == UA_INVALID_FD) {
             int error = UA_ERRNO;
             UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
                               UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen, 0, error);
+            conn->currentAddress = ai->ai_next;
             continue;
         }
         UA_StatusCode res = UA_EventLoopZephyr_setNonBlocking(fd);
@@ -129,6 +106,7 @@ TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
                           UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen,
                           (uintptr_t)fd, error);
         UA_close(fd);
+        conn->currentAddress = ai->ai_next;
     }
     if(!validate)
         UA_LOG_WARNING(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
@@ -136,7 +114,6 @@ TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
                        conn->rfd.connectionId);
     return UA_INVALID_FD;
 }
-#endif
 
 /* Deferred so events already collected for the old socket cannot be mistaken
  * for activity on its replacement. The application sees the same connection ID. */
@@ -147,7 +124,7 @@ TCP_retry(void *application, void *context) {
     TCP_FD *conn = (TCP_FD*)context;
     UA_LOCK(&el->elMutex);
     conn->rfd.dc.callback = NULL;
-#if TCP_HAS_DNS
+    conn->currentAddress = conn->currentAddress->ai_next;
     UA_fd fd = TCP_nextSocket(conn, false);
     if(fd != UA_INVALID_FD) {
         UA_EventLoopZephyr_deregisterFD(el, &conn->rfd);
@@ -161,15 +138,13 @@ TCP_retry(void *application, void *context) {
                        "TCP %" PRIuPTR " | Could not connect: socket registration failed",
                        conn->rfd.connectionId);
     }
-#endif
     TCP_shutdown(&pcm->cm, conn);
     UA_UNLOCK(&el->elMutex);
 }
 
 static UA_Boolean
 TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
-#if TCP_HAS_DNS
-    if(conn->nextAddress && !conn->rfd.dc.callback) {
+    if(conn->currentAddress && conn->currentAddress->ai_next && !conn->rfd.dc.callback) {
         UA_EventLoop *el = cm->eventSource.eventLoop;
         conn->rfd.dc.callback = TCP_retry;
         conn->rfd.dc.application = cm;
@@ -177,10 +152,6 @@ TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
         el->addDelayedCallback(el, &conn->rfd.dc);
         return true;
     }
-#else
-    (void)cm;
-    (void)conn;
-#endif
     return false;
 }
 
@@ -977,7 +948,7 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
     }
     newConn->rfd.connectionId = connectionId;
     newConn->rfd.es = &pcm->cm.eventSource;
-    newConn->addresses = newConn->nextAddress = info;
+    newConn->addresses = newConn->currentAddress = info;
     UA_fd newSock = TCP_nextSocket(newConn, validate);
     if(newSock == UA_INVALID_FD || validate) {
         TCP_clearCandidates(newConn);
@@ -991,8 +962,6 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
     UA_StatusCode res;
 
     newConn->rfd.fd = newSock;
-    newConn->rfd.connectionId = connectionId;
-    newConn->rfd.es = &pcm->cm.eventSource;
     newConn->rfd.eventSourceCB = (UA_FDCallback)TCP_connectionSocketCallback;
     newConn->rfd.listenEvents = UA_FDEVENT_OUT; /* Switched to _IN once the
                                                  * connection is open */
@@ -1014,7 +983,6 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
     /* Register internally in the EventSource */
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
-
 
     /* Signal the new connection to the application as asynchronously opening */
     UA_UNLOCK(&el->elMutex);
