@@ -1,0 +1,94 @@
+name: DNS runtime validation
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-check
+            mingw-w64-x86_64-python
+      - name: Build networking regression tests
+        run: |
+          cmake -S . -B build -GNinja -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=Debug -DUA_NAMESPACE_ZERO=MINIMAL -DUA_ENABLE_PUBSUB=OFF -DUA_ENABLE_PUBSUB_INFORMATIONMODEL=OFF -DUA_BUILD_UNIT_TESTS=ON -DUA_LOGLEVEL=100
+          cmake --build build --target check_eventloop check_eventloop_tcp check_eventloop_tcp_dns check_eventloop_udp check_eventloop_iocp -j4
+      - name: Run networking regression tests on Windows
+        run: ctest --test-dir build --output-on-failure -R '^check_eventloop(_tcp|_tcp_dns|_udp|_iocp)?$'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-${{ matrix.compiler }}-logs
+          path: build/Testing
+  msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test framework
+        shell: pwsh
+        run: vcpkg install check:x64-windows-static
+      - name: Build networking regression tests
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<IF:$<CONFIG:Debug>,Debug,>' -DCMAKE_BUILD_TYPE=Debug -DUA_NAMESPACE_ZERO=MINIMAL -DUA_ENABLE_PUBSUB=OFF -DUA_ENABLE_PUBSUB_INFORMATIONMODEL=OFF -DUA_BUILD_UNIT_TESTS=ON -DUA_LOGLEVEL=100
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Debug --target check_eventloop check_eventloop_tcp check_eventloop_tcp_dns check_eventloop_udp check_eventloop_iocp -j4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run networking regression tests on Windows
+        shell: pwsh
+        run: ctest --test-dir build -C Debug --output-on-failure -R '^check_eventloop(_tcp|_tcp_dns|_udp|_iocp)?$'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-msvc-logs
+          path: build/Testing
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, gcc32, tcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: |
+          if [ '${{ matrix.compiler }}' = gcc32 ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get update -qq
+            sudo apt-get install -y gcc-multilib check:i386 libsubunit-dev:i386 ninja-build
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y check ninja-build tcc clang
+          fi
+      - name: Build and run networking tests
+        run: |
+          compiler='${{ matrix.compiler }}'
+          extra=()
+          if [ "$compiler" = gcc32 ]; then
+            compiler=gcc
+            export PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig
+            extra=(-DCMAKE_C_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32)
+          fi
+          cmake -S . -B build -GNinja -DCMAKE_C_COMPILER="$compiler" "${extra[@]}" -DCMAKE_BUILD_TYPE=Debug -DUA_NAMESPACE_ZERO=MINIMAL -DUA_ENABLE_PUBSUB=OFF -DUA_ENABLE_PUBSUB_INFORMATIONMODEL=OFF -DUA_BUILD_UNIT_TESTS=ON -DUA_LOGLEVEL=100
+          cmake --build build --target check_eventloop check_eventloop_tcp check_eventloop_tcp_dns check_eventloop_tcp_candidates check_eventloop_udp check_eventloop_udp_dns -j4
+          ctest --test-dir build --output-on-failure -R '^check_eventloop(_tcp|_tcp_dns|_tcp_candidates|_udp|_udp_dns)?$'
+          ctest --test-dir build --output-on-failure --repeat until-fail:10 -R '^check_eventloop_tcp_dns$'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-${{ matrix.compiler }}-logs
+          path: build/Testing
