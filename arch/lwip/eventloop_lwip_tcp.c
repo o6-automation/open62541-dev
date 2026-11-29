@@ -12,6 +12,8 @@
 
 #if defined(UA_ARCHITECTURE_LWIP)
 
+#include "../common/eventloop_tcp_log.h"
+
 /* Configuration parameters */
 #define TCP_MANAGERPARAMS 2
 
@@ -85,6 +87,33 @@ TCP_clearCandidates(TCP_FD *conn) {
 #endif
 }
 
+static void
+TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error) {
+#if TCP_HAS_DNS
+    struct addrinfo *ai = conn->addresses;
+    while(ai && ai->ai_next != conn->nextAddress)
+        ai = ai->ai_next;
+    if(ai) {
+        UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                          level, action, ai->ai_addr, ai->ai_addrlen,
+                          (uintptr_t)conn->rfd.fd, error);
+        return;
+    }
+#endif
+    if(error)
+        UA_LOG_DEBUG(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | Connection attempt failed: %s (%d)",
+                     conn->rfd.connectionId, strerror(error), error);
+    else {
+        struct sockaddr_storage peer;
+        socklen_t length = sizeof(peer);
+        if(lwip_getpeername(conn->rfd.fd, (struct sockaddr*)&peer, &length) == 0)
+            UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                              level, action, (struct sockaddr*)&peer, length,
+                              (uintptr_t)conn->rfd.fd, 0);
+    }
+}
+
 #if TCP_HAS_DNS
 static UA_FD
 TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
@@ -92,20 +121,35 @@ TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
         struct addrinfo *ai = conn->nextAddress;
         conn->nextAddress = ai->ai_next;
         UA_FD fd = UA_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if(fd == UA_INVALID_FD)
+        if(fd == UA_INVALID_FD) {
+            int error = UA_ERRNO;
+            UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                              UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen, 0, error);
             continue;
+        }
         UA_StatusCode res = UA_EventLoopLWIP_setNonBlocking(fd);
         res |= UA_EventLoopLWIP_setNoSigPipe(fd);
         res |= TCP_setNoNagle(fd);
         if(res == UA_STATUSCODE_GOOD) {
             if(validate)
                 return fd;
+            UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                              UA_LOGLEVEL_DEBUG, "Trying", ai->ai_addr, ai->ai_addrlen,
+                              (uintptr_t)fd, 0);
             int error = UA_connect(fd, ai->ai_addr, (int)ai->ai_addrlen);
             if(error == 0 || UA_ERRNO == UA_INPROGRESS || UA_ERRNO == UA_WOULDBLOCK)
                 return fd;
         }
+        int error = UA_ERRNO;
+        UA_TCP_logAddress(conn->rfd.es->eventLoop->logger, conn->rfd.connectionId,
+                          UA_LOGLEVEL_DEBUG, "", ai->ai_addr, ai->ai_addrlen,
+                          (uintptr_t)fd, error);
         UA_close(fd);
     }
+    if(!validate)
+        UA_LOG_WARNING(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: all resolved addresses failed",
+                       conn->rfd.connectionId);
     return UA_INVALID_FD;
 }
 #endif
@@ -129,6 +173,9 @@ TCP_retry(void *application, void *context) {
             UA_UNLOCK(&el->elMutex);
             return;
         }
+        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: socket registration failed",
+                       conn->rfd.connectionId);
     }
 #endif
     TCP_shutdown(&pcm->cm, conn);
@@ -151,6 +198,23 @@ TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
     (void)conn;
 #endif
     return false;
+}
+
+static void
+TCP_connectionError(UA_ConnectionManager *cm, TCP_FD *conn, int error) {
+    if(conn->rfd.listenEvents & UA_FDEVENT_OUT) {
+        TCP_logCandidate(conn, UA_LOGLEVEL_DEBUG, "", error);
+        if(TCP_scheduleRetry(cm, conn))
+            return;
+        UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: all resolved addresses failed",
+                       conn->rfd.connectionId);
+    } else {
+        UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Connection lost: %s (%d)",
+                       conn->rfd.connectionId, strerror(error), error);
+    }
+    TCP_shutdown(cm, conn);
 }
 
 /* Test if the ConnectionManager can be stopped */
@@ -176,8 +240,8 @@ TCP_delayedClose(void *application, void *context) {
     UA_LOCK(&el->elMutex);
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP,
-                 "TCP %u\t| Delayed closing of the connection",
-                 (unsigned)conn->rfd.fd);
+                 "TCP %" PRIuPTR " | Delayed closing of the connection",
+                 conn->rfd.connectionId);
 
     /* Ensure reuse is possible right away. Port-stealing is no longer an issue
      * as the socket gets closed anyway. And we do not want to wait for the
@@ -204,12 +268,12 @@ TCP_delayedClose(void *application, void *context) {
     int ret = UA_close(conn->rfd.fd);
     if(ret == 0) {
         UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Socket closed", (unsigned)conn->rfd.fd);
+                    "TCP %" PRIuPTR " | Connection closed", conn->rfd.connectionId);
     } else {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Could not close the socket (%s)",
-                          (unsigned)conn->rfd.fd, errno_str));
+                          "TCP %" PRIuPTR " | Could not close the socket (%s)",
+                          conn->rfd.connectionId, errno_str));
     }
 
     UA_free(conn);
@@ -239,17 +303,13 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
     if(conn->rfd.dc.callback)
         return;
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Activity on the socket",
-                 (unsigned)conn->rfd.fd);
+    UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Activity on the socket",
+                 conn->rfd.connectionId);
 
     /* Error. The connection has closed. */
     if(event == UA_FDEVENT_ERR) {
-        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| The connection closes with error %i",
-                    (unsigned)conn->rfd.fd, getSockError(conn));
-        if(!TCP_scheduleRetry(cm, conn))
-            TCP_shutdown(cm, conn);
+        TCP_connectionError(cm, conn, getSockError(conn));
         return;
     }
 
@@ -260,17 +320,11 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
     if(event == UA_FDEVENT_OUT) {
         int error = getSockError(conn);
         if(error != 0) {
-            UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                        "TCP %u\t| The connection closes with error %i",
-                        (unsigned)conn->rfd.fd, error);
-            if(!TCP_scheduleRetry(cm, conn))
-                TCP_shutdown(cm, conn);
+            TCP_connectionError(cm, conn, error);
             return;
         }
 
-        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP %u\t| Opening a new connection",
-                     (unsigned)conn->rfd.fd);
+        TCP_logCandidate(conn, UA_LOGLEVEL_INFO, "Connected to", 0);
 
         TCP_clearCandidates(conn);
 
@@ -288,9 +342,9 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
         return;
     }
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Allocate receive buffer",
-                 (unsigned)conn->rfd.fd);
+    UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Allocate receive buffer",
+                 conn->rfd.connectionId);
 
     /* Use the already allocated receive-buffer */
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
@@ -307,18 +361,17 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
            UA_ERRNO == UA_AGAIN)
             return; /* Temporary error on an non-blocking socket */
 
-        /* Orderly shutdown of the socket */
-        UA_LOG_SOCKET_ERRNO_WRAP(
-           UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                        "TCP %u\t| recv signaled the socket was shutdown (%s)",
-                        (unsigned)conn->rfd.fd, errno_str));
+        if(ret < 0)
+            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "TCP %" PRIuPTR " | Receive failed: %s (%d)",
+                           conn->rfd.connectionId, strerror(UA_ERRNO), UA_ERRNO);
         TCP_shutdown(cm, conn);
         return;
     }
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Received message of size %u",
-                 (unsigned)conn->rfd.fd, (unsigned)ret);
+    UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Received message of size %u",
+                 conn->rfd.connectionId, (unsigned)ret);
 
     /* Callback to the application layer */
     response.length = (size_t)ret; /* Set the length of the received buffer */
@@ -340,8 +393,8 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     UA_LOCK_ASSERT(&el->elMutex);
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Callback on server socket",
-                 (unsigned)conn->rfd.fd);
+                 "TCP %" PRIuPTR " | Callback on server socket",
+                 conn->rfd.connectionId);
 
     /* Try to accept a new connection */
     struct sockaddr_storage remote;
@@ -356,8 +409,8 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
         if(cm->eventSource.state != UA_EVENTSOURCESTATE_STOPPING) {
             UA_LOG_SOCKET_ERRNO_WRAP(
                 UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                               "TCP %u\t| Error %s, closing the server socket",
-                               (unsigned)conn->rfd.fd, errno_str));
+                               "TCP %" PRIuPTR " | Error %s, closing the server socket",
+                               conn->rfd.connectionId, errno_str));
         }
 
         TCP_shutdown(cm, conn);
@@ -372,12 +425,9 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     if(get_res != 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| getnameinfo(...) could not resolve the "
-                          "hostname (%s)", (unsigned)conn->rfd.fd, errno_str));
+                          "TCP %" PRIuPTR " | getnameinfo(...) could not resolve the "
+                          "hostname (%s)", conn->rfd.connectionId, errno_str));
     }
-    UA_LOG_INFO(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                "TCP %u\t| Connection opened from \"%s\" via the server socket %u",
-                (unsigned)newsockfd, hoststr, (unsigned)conn->rfd.fd);
 
     /* Configure the new socket */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
@@ -387,8 +437,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_SOCKET_ERRNO_WRAP(
             UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP %u\t| Error setting the TCP options (%s)",
-                           (unsigned)newsockfd, errno_str));
+                           "TCP | Error setting the TCP options (%s)", errno_str));
         /* Close the new socket */
         UA_close(newsockfd);
         return;
@@ -398,8 +447,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
     if(!newConn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error allocating memory for the socket",
-                       (unsigned)newsockfd);
+                       "TCP | Error allocating memory for the socket");
         UA_close(newsockfd);
         return;
     }
@@ -416,8 +464,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     res = UA_EventLoopLWIP_registerFD(el, &newConn->rfd);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error registering the socket",
-                       (unsigned)newsockfd);
+                       "TCP | Error registering the socket");
         UA_free(newConn);
         UA_close(newsockfd);
         return;
@@ -431,6 +478,9 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
             ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
+    UA_TCP_logAddress(cm->eventSource.eventLoop->logger, newConn->rfd.connectionId,
+                      UA_LOGLEVEL_INFO, "Accepted connection from",
+                      (struct sockaddr*)&remote, sizeof(remote), (uintptr_t)newsockfd, 0);
 
     /* Forward the remote hostname to the application */
     UA_KeyValuePair kvp;
@@ -482,9 +532,8 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     if(listenSocket == UA_INVALID_FD) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Error opening the listen socket for "
-                          "\"%s\" on port %u (%s)",
-                          (unsigned)listenSocket, addrstr, port, errno_str));
+                          "TCP | Error opening the listen socket for "
+                          "\"%s\" on port %u (%s)", addrstr, port, errno_str));
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -497,8 +546,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
        UA_setsockopt(listenSocket, IPPROTO_IPV6, IPV6_V6ONLY,
                      (const char*)&optval, sizeof(optval)) == -1) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not set an IPv6 socket to IPv6 only",
-                       (unsigned)listenSocket);
+                       "TCP | Could not set an IPv6 socket to IPv6 only");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -508,8 +556,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     if(reuseaddr &&
        UA_EventLoopLWIP_setReusable(listenSocket) != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not make the socket addr reusable",
-                       (unsigned)listenSocket);
+                       "TCP | Could not make the socket addr reusable");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -517,8 +564,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     /* Set the socket non-blocking */
     if(UA_EventLoopLWIP_setNonBlocking(listenSocket) != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not set the socket non-blocking",
-                       (unsigned)listenSocket);
+                       "TCP | Could not set the socket non-blocking");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -526,8 +572,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     /* Suppress interrupts from the socket */
     if(UA_EventLoopLWIP_setNoSigPipe(listenSocket) != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Could not disable SIGPIPE",
-                       (unsigned)listenSocket);
+                       "TCP | Could not disable SIGPIPE");
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -547,23 +592,20 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     /* If the INADDR_ANY is used, use the local hostname */
     char hoststr[UA_MAXHOSTNAME_LENGTH];
     if(hostname) {
-        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Creating listen socket for \"%s\" on port %u",
-                    (unsigned)listenSocket, hostname, port);
+        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP | Creating listen socket for \"%s\" on port %u", hostname, port);
     } else {
         UA_gethostname(hoststr, UA_MAXHOSTNAME_LENGTH);
         hostname = hoststr;
-        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Creating listen socket for \"%s\" "
-                    "(with local hostname \"%s\") on port %u",
-                    (unsigned)listenSocket, addrstr, hostname, port);
+        UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP | Creating listen socket for \"%s\" "
+                    "(with local hostname \"%s\") on port %u", addrstr, hostname, port);
     }
 
     if(ret < 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Error binding the socket to the address %s (%s)",
-                          (unsigned)listenSocket, hostname, errno_str));
+                          "TCP | Error binding the socket to the address %s (%s)", hostname, errno_str));
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
     }
@@ -579,8 +621,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     if(UA_listen(listenSocket, UA_MAXBACKLOG) < 0) {
         UA_LOG_SOCKET_ERRNO_WRAP(
            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                          "TCP %u\t| Error listening on the socket (%s)",
-                          (unsigned)listenSocket, errno_str));
+                          "TCP | Error listening on the socket (%s)", errno_str));
         UA_EventLoopLWIP_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -590,8 +631,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
     if(!newConn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error allocating memory for the socket",
-                       (unsigned)listenSocket);
+                       "TCP | Error allocating memory for the socket");
         UA_EventLoopLWIP_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -609,8 +649,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
     UA_StatusCode res = UA_EventLoopLWIP_registerFD(el, &newConn->rfd);
     if(res != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error registering the socket",
-                       (unsigned)listenSocket);
+                       "TCP | Error registering the socket");
         UA_free(newConn);
         UA_EventLoopLWIP_setReusable(listenSocket); /* Ensure reuse is possible */
         UA_close(listenSocket);
@@ -625,6 +664,9 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
             ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
+    UA_TCP_logAddress(el->eventLoop.logger, newConn->rfd.connectionId,
+                      UA_LOGLEVEL_INFO, "Listening on", ai->ai_addr, ai->ai_addrlen,
+                      (uintptr_t)listenSocket, 0);
 
     /* Set up the callback parameters */
     UA_String listenAddress = UA_STRING((char*)(uintptr_t)hostname);
@@ -734,8 +776,8 @@ TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn) {
 
     if(conn->rfd.dc.callback) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                     "TCP %u\t| Cannot shutdown - already triggered",
-                     (unsigned)conn->rfd.fd);
+                     "TCP %" PRIuPTR " | Cannot shutdown - already triggered",
+                     conn->rfd.connectionId);
         return;
     }
 
@@ -743,8 +785,8 @@ TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn) {
     UA_shutdown(conn->rfd.fd, UA_SHUT_RDWR);
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP %u\t| Shutdown triggered",
-                 (unsigned)conn->rfd.fd);
+                 "TCP %" PRIuPTR " | Shutdown triggered",
+                 conn->rfd.connectionId);
 
     /* Add to the delayed callback list. Will be cleaned up in the next
      * iteration. */
@@ -766,12 +808,16 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP\t| Cannot close TCP connection %u - not found",
-                       (unsigned)connectionId);
+                       "TCP %" PRIuPTR " | Cannot close: connection not found",
+                       connectionId);
         UA_UNLOCK(&el->elMutex);
         return UA_STATUSCODE_BADNOTFOUND;
     }
 
+    if((conn->rfd.listenEvents & UA_FDEVENT_OUT) &&
+       (!conn->rfd.dc.callback || conn->rfd.dc.callback == TCP_retry))
+        UA_LOG_INFO(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connection attempt cancelled", conn->rfd.connectionId);
     TCP_shutdown(cm, conn);
 
     UA_UNLOCK(&el->elMutex);
@@ -805,8 +851,8 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     do {
         ssize_t n = 0;
         do {
-            UA_LOG_DEBUG(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                         "TCP %u\t| Attempting to send", (unsigned)connectionId);
+            UA_LOG_TRACE(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                         "TCP %" PRIuPTR " | Attempting to send", connectionId);
             size_t bytes_to_send = buf->length - nWritten;
             n = UA_send(socket,
                         (const char*)buf->data + nWritten,
@@ -836,9 +882,9 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 
  shutdown:
     UA_LOG_SOCKET_ERRNO_WRAP(
-       UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %u\t| Send failed with error %s",
-                    (unsigned)connectionId, errno_str));
+       UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Send failed with error %s",
+                    connectionId, errno_str));
     TCP_shutdownConnection(cm, connectionId);
     UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_BADCONNECTIONCLOSED;
@@ -940,8 +986,15 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     strncpy(hostname, (const char*)addr->data, addr->length);
     hostname[addr->length] = 0;
 
-    UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                 "TCP\t| Open a connection to \"%s\" on port %s", hostname, portStr);
+    uintptr_t connectionId;
+    do {
+        connectionId = ++pcm->connectionIdCounter;
+    } while(!connectionId || ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId));
+    if(!validate)
+        UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connecting to %s%s%s:%s", connectionId,
+                    strchr(hostname, ':') ? "[" : "", hostname,
+                    strchr(hostname, ':') ? "]" : "", portStr);
 
 #if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
     /* Create the socket description from the connectString
@@ -958,8 +1011,8 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     int error = UA_getaddrinfo(hostname, portStr, &hints, &info);
     if(error != 0) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP\t| Lookup of %s failed (%s)",
-                       hostname, strerror(error));
+                       "TCP %" PRIuPTR " | Lookup of %s failed (%s)",
+                       connectionId, hostname, strerror(error));
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
@@ -968,6 +1021,7 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
         UA_freeaddrinfo(info);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    newConn->rfd.connectionId = connectionId;
     newConn->rfd.es = &pcm->cm.eventSource;
     newConn->addresses = newConn->nextAddress = info;
     UA_FD newSock = TCP_nextSocket(newConn, validate);
@@ -1002,8 +1056,14 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     addr2.sin_family = AF_INET;
     addr2.sin_port = PP_HTONS(*port);
     inet_addr_from_ip4addr(&addr2.sin_addr, ip_2_ip4(&ipaddr));
+    UA_TCP_logAddress(el->eventLoop.logger, connectionId, UA_LOGLEVEL_DEBUG, "Trying",
+                      (struct sockaddr*)&addr2, sizeof(addr2), (uintptr_t)newSock, 0);
     int error = UA_connect(newSock, (struct sockaddr*)&addr2, sizeof(addr2));
     if(error != 0 && UA_ERRNO != UA_INPROGRESS && UA_ERRNO != UA_WOULDBLOCK) {
+        UA_TCP_logAddress(el->eventLoop.logger, connectionId, UA_LOGLEVEL_DEBUG, "",
+                          (struct sockaddr*)&addr2, sizeof(addr2), (uintptr_t)newSock, UA_ERRNO);
+        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Could not connect: address failed", connectionId);
         UA_close(newSock);
         return UA_STATUSCODE_BADCONNECTIONREJECTED;
     }
@@ -1015,6 +1075,7 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
 #endif
 
     newConn->rfd.fd = newSock;
+    newConn->rfd.connectionId = connectionId;
     newConn->rfd.es = &pcm->cm.eventSource;
     newConn->rfd.eventSourceCB = TCP_connectionSocketCallback;
     newConn->rfd.listenEvents = UA_FDEVENT_OUT; /* Switched to _IN once the
@@ -1035,17 +1096,9 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
     }
 
     /* Register internally in the EventSource */
-    /* Zero is reserved; skip live IDs if the counter wraps. */
-    do {
-        newConn->rfd.connectionId = ++pcm->connectionIdCounter;
-    } while(!newConn->rfd.connectionId ||
-            ZIP_FIND(UA_FDTree, &pcm->fds, &newConn->rfd.connectionId));
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
-    UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                "TCP %u\t| Opening a connection to \"%s\" on port %s",
-                (unsigned)newSock, hostname, portStr);
 
     /* Signal the new connection to the application as asynchronously opening */
     UA_UNLOCK(&el->elMutex);
@@ -1155,7 +1208,12 @@ TCP_eventSourceStart(UA_EventSource *es) {
 static void *
 TCP_shutdownCB(void *application, UA_RegisteredFD *rfd) {
     UA_ConnectionManager *cm = (UA_ConnectionManager*)application;
-    TCP_shutdown(cm, (TCP_FD*)rfd);
+    TCP_FD *conn = (TCP_FD*)rfd;
+    if((conn->rfd.listenEvents & UA_FDEVENT_OUT) &&
+       (!conn->rfd.dc.callback || conn->rfd.dc.callback == TCP_retry))
+        UA_LOG_INFO(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connection attempt cancelled", conn->rfd.connectionId);
+    TCP_shutdown(cm, conn);
     return NULL;
 }
 

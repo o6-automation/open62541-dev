@@ -35,6 +35,62 @@ typedef int TestSocket;
 
 typedef struct {
     uintptr_t id;
+    unsigned connecting, connected, failed, cancelled;
+    unsigned attempts;
+} LogCapture;
+
+static void
+captureLog(void *context, UA_LogLevel level, UA_LogCategory category,
+           const char *format, va_list args) {
+    (void)category;
+    if(level == UA_LOGLEVEL_TRACE)
+        return;
+    LogCapture *capture = (LogCapture*)context;
+    UA_String text = UA_STRING_NULL;
+    ck_assert_uint_eq(UA_String_vformat(&text, format, args), UA_STATUSCODE_GOOD);
+    char line[1024];
+    size_t length = text.length < sizeof(line) - 1 ? text.length : sizeof(line) - 1;
+    memcpy(line, text.data, length);
+    line[length] = 0;
+    UA_String_clear(&text);
+    if(strncmp(line, "TCP ", 4) != 0)
+        return;
+    char *end;
+    uintptr_t id = (uintptr_t)strtoumax(line + 4, &end, 10);
+    if(end == line + 4 || strncmp(end, " | ", 3) != 0)
+        return;
+    if(strstr(end, "Connecting to ")) {
+        if(!capture->id)
+            capture->id = id;
+        if(id == capture->id) {
+            ck_assert_int_eq(level, UA_LOGLEVEL_INFO);
+            capture->connecting++;
+        }
+    }
+    if(id != capture->id)
+        return;
+    if(strstr(end, "Trying ")) {
+        ck_assert_int_eq(level, UA_LOGLEVEL_DEBUG);
+        capture->attempts++;
+    }
+    if(strstr(end, "Connected to ")) {
+        ck_assert_int_eq(level, UA_LOGLEVEL_INFO);
+        capture->connected++;
+    }
+    if(strstr(end, "Could not connect:")) {
+        ck_assert_int_eq(level, UA_LOGLEVEL_WARNING);
+        capture->failed++;
+    }
+    if(strstr(end, "Connection attempt cancelled")) {
+        ck_assert_int_eq(level, UA_LOGLEVEL_INFO);
+        capture->cancelled++;
+    }
+    if(strstr(end, " failed:") && !strstr(end, "Could not connect:"))
+        ck_assert_int_eq(level, UA_LOGLEVEL_DEBUG);
+}
+
+typedef struct {
+    uintptr_t id;
     unsigned opening, established, closing, received;
     UA_Boolean cancel;
 } Connection;
@@ -72,7 +128,9 @@ pump(UA_EventLoop *el, unsigned iterations) {
  * Modes: IPv4, IPv6, refusal, immediate cancellation, pending cancellation,
  * shutdown while pending, literal IPv4/IPv6, concurrent fallback, and counter wraparound. */
 START_TEST(dnsFallback) {
-    UA_EventLoop *el = newLoop(UA_Log_Stdout);
+    LogCapture capture = {0};
+    UA_Logger logger = {captureLog, &capture, NULL};
+    UA_EventLoop *el = newLoop(&logger);
     ck_assert_ptr_nonnull(el);
     el->dateTime_nowMonotonic = UA_DateTime_now_fake;
     UA_ConnectionManager *cm = newTCP(UA_STRING("tcp"));
@@ -238,6 +296,16 @@ START_TEST(dnsFallback) {
     for(unsigned i = 0; i < 1000 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
         pump(el, 1);
     ck_assert_uint_eq(c.closing, 1);
+    ck_assert(capture.id == c.id);
+    ck_assert_uint_eq(capture.connecting, 1);
+    ck_assert_uint_eq(capture.connected, success ? 1 : 0);
+    ck_assert_uint_eq(capture.failed, _i == 2 ? 1 : 0);
+    if(_i == 3)
+        ck_assert_uint_eq(capture.cancelled, 1);
+#if UA_LOGLEVEL <= 200
+    if(success || _i == 2)
+        ck_assert(capture.attempts > 0);
+#endif
     ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_BADNOTFOUND);
     UA_ByteString stale = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(cm->allocNetworkBuffer(cm, c.id, &stale, 4), UA_STATUSCODE_GOOD);

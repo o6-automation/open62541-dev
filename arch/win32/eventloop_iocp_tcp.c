@@ -6,6 +6,7 @@
 #ifdef UA_ARCHITECTURE_WIN32
 
 #include "eventloop_iocp.h"
+#include "../common/eventloop_tcp_log.h"
 
 #include "../../deps/mp_printf.h"
 #include <mswsock.h>
@@ -176,6 +177,8 @@ notifyClosing(UA_RegisteredSocketIOCP *rs) {
     if(!rs->callbackOpened || rs->closingCallbackSent || !rs->callback)
         return;
     rs->closingCallbackSent = true;
+    UA_LOG_INFO(rs->manager->eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                "TCP %" PRIuPTR " | Connection closed", rs->connectionId);
     rs->callback(&rs->manager->cm, (uintptr_t)rs->connectionId,
                  rs->application, &rs->context,
                  UA_CONNECTIONSTATE_CLOSING,
@@ -327,7 +330,20 @@ TCP_beginClose(UA_RegisteredSocketIOCP *rs, UA_StatusCode reason) {
         (UA_TCPConnectionManagerIOCP*)rs->manager;
     UA_IOCPSocketState oldState = rs->state;
     rs->state = UA_IOCP_SOCKET_CLOSING;
-    (void)reason;
+    if(oldState == UA_IOCP_SOCKET_TCP_CONNECTING) {
+        if(reason == UA_STATUSCODE_GOOD || reason == UA_STATUSCODE_BADCONNECTIONCLOSED)
+            UA_LOG_INFO(manager->base.eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                        "TCP %" PRIuPTR " | Connection attempt cancelled", rs->connectionId);
+        else
+            UA_LOG_WARNING(manager->base.eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                           "TCP %" PRIuPTR " | Could not connect: %s", rs->connectionId,
+                           reason == UA_STATUSCODE_BADCONNECTIONREJECTED ?
+                               "all resolved addresses failed" : UA_StatusCode_name(reason));
+    } else if(reason != UA_STATUSCODE_GOOD && reason != UA_STATUSCODE_BADCONNECTIONCLOSED) {
+        UA_LOG_WARNING(manager->base.eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                       "TCP %" PRIuPTR " | Connection lost: %s",
+                       rs->connectionId, UA_StatusCode_name(reason));
+    }
     if(oldState == UA_IOCP_SOCKET_TCP_CONNECTING ||
        oldState == UA_IOCP_SOCKET_TCP_ESTABLISHED) {
         UA_assert(manager->base.connectionCount > 0);
@@ -359,6 +375,10 @@ reportRemoteAddress(UA_TCPConnectionIOCP *connection,
     if(getpeername(rs->socket, (struct sockaddr*)&address, &addressLength) == 0)
         getnameinfo((struct sockaddr*)&address, addressLength,
                     host, sizeof(host), NULL, 0, NI_NUMERICHOST);
+    UA_TCP_logAddress(rs->manager->eventLoop->eventLoop.logger, rs->connectionId,
+                      UA_LOGLEVEL_INFO, rs->callbackOpened ? "Connected to" : "Accepted connection from",
+                      host[0] ? (struct sockaddr*)&address : NULL,
+                      (size_t)addressLength, (uintptr_t)rs->socket, 0);
     UA_String remote = UA_STRING(host);
     UA_KeyValuePair pair;
     pair.key = UA_QUALIFIEDNAME(0, "remote-address");
@@ -396,6 +416,9 @@ receiveCompletion(UA_IOCPOperation *operation, DWORD bytes, DWORD error) {
         TCP_beginClose(operation->owner, reason);
         return;
     }
+    UA_LOG_TRACE(operation->owner->manager->eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Received %lu bytes",
+                 operation->owner->connectionId, (unsigned long)bytes);
     UA_ByteString message = {bytes, connection->input.receive.buffer.data};
     operation->owner->callback(&operation->owner->manager->cm,
                                (uintptr_t)operation->owner->connectionId,
@@ -470,6 +493,9 @@ sendCompletion(UA_IOCPOperation *operation, DWORD bytes, DWORD error) {
         UA_IOCP_maybeQueueClose(operation->owner);
         return;
     }
+    UA_LOG_TRACE(operation->owner->manager->eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %" PRIuPTR " | Sent %lu bytes",
+                 operation->owner->connectionId, (unsigned long)bytes);
     send->offset += bytes;
     connection->lastSendProgress =
         operation->owner->manager->eventLoop->eventLoop.dateTime_nowMonotonic(
@@ -542,6 +568,13 @@ connectCompletion(UA_IOCPOperation *operation, DWORD bytes, DWORD error) {
     if(error != 0 ||
        setsockopt(rs->socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
                   NULL, 0) != 0) {
+        if(!error)
+            error = (DWORD)WSAGetLastError();
+        UA_TCP_logAddress(rs->manager->eventLoop->eventLoop.logger, rs->connectionId,
+                          UA_LOGLEVEL_DEBUG, "",
+                          (struct sockaddr*)&connection->input.connect.remoteAddress,
+                          (size_t)connection->input.connect.remoteAddressLength,
+                          (uintptr_t)rs->socket, (int)error);
         UA_StatusCode result = connectNextAddress(connection);
         if(result != UA_STATUSCODE_GOOD)
             TCP_beginClose(rs, result);
@@ -585,6 +618,10 @@ submitConnect(UA_TCPConnectionIOCP *connection,
             (struct sockaddr*)&local, localLength) != 0)
         return UA_IOCP_statusFromSocketError((DWORD)WSAGetLastError());
 
+    UA_TCP_logAddress(connection->registeredSocket.manager->eventLoop->eventLoop.logger,
+                      connection->registeredSocket.connectionId, UA_LOGLEVEL_DEBUG, "Trying",
+                      remoteAddress, (size_t)remoteAddressLength,
+                      (uintptr_t)connection->registeredSocket.socket, 0);
     UA_IOCP_prepareOperation(&connect->operation);
     BOOL result = connection->connectEx(
         connection->registeredSocket.socket,
@@ -595,6 +632,10 @@ submitConnect(UA_TCPConnectionIOCP *connection,
         DWORD error = (DWORD)WSAGetLastError();
         if(error != WSA_IO_PENDING) {
             UA_IOCP_abortOperation(&connect->operation);
+            UA_TCP_logAddress(connection->registeredSocket.manager->eventLoop->eventLoop.logger,
+                              connection->registeredSocket.connectionId, UA_LOGLEVEL_DEBUG, "",
+                              remoteAddress, (size_t)remoteAddressLength,
+                              (uintptr_t)connection->registeredSocket.socket, (int)error);
             return UA_IOCP_statusFromSocketError(error);
         }
     }
@@ -1029,6 +1070,11 @@ openActive(UA_TCPConnectionManagerIOCP *manager,
         connection->addresses = resolved;
         connection->nextAddress = ai->ai_next;
         resolved = NULL; // Ownership transfers to the logical connection.
+        UA_LOG_INFO(manager->base.eventLoop->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | Connecting to %s%s%s:%s",
+                    connection->registeredSocket.connectionId,
+                    strchr(hostname, ':') ? "[" : "", hostname,
+                    strchr(hostname, ':') ? "]" : "", portString);
         connection->registeredSocket.callbackOpened = true;
         callback(&manager->base.cm, (uintptr_t)connection->registeredSocket.connectionId, application,
                  &connection->registeredSocket.context,
