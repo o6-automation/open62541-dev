@@ -46,7 +46,14 @@ _UA_BEGIN_DECLS
 #define NI_MAXHOST 1025
 #define NI_MAXSERV 32
 
-#if !LWIP_DNS && !defined(UA_ARCHITECTURE_POSIX)
+/* Address resolution can come from lwIP or the POSIX host. */
+#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#define UA_HAS_GETADDRINFO 1
+#else
+#define UA_HAS_GETADDRINFO 0
+#endif
+
+#if !UA_HAS_GETADDRINFO
 #define AI_PASSIVE      0x01
 #define AI_CANONNAME    0x02
 #define AI_NUMERICHOST  0x04
@@ -159,9 +166,7 @@ lwip_gethostname(char *name, size_t len) {
 #if LWIP_DNS
 #define UA_getaddrinfo lwip_getaddrinfo
 #define UA_freeaddrinfo lwip_freeaddrinfo
-#endif
-
-#if !LWIP_DNS && defined(UA_ARCHITECTURE_POSIX)
+#elif defined(UA_ARCHITECTURE_POSIX)
 #include <netdb.h>
 #define UA_getaddrinfo getaddrinfo
 #define UA_freeaddrinfo freeaddrinfo

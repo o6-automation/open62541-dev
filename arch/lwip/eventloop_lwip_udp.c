@@ -302,7 +302,7 @@ getHostAndPortFromParams(const UA_KeyValueMap *params, char *hostname,
     return 1;
 }
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
 static int
 getConnectionInfoFromParams(const UA_KeyValueMap *params,
                             char *hostname, char *portStr,
@@ -845,7 +845,7 @@ UDP_registerListenSockets(UA_LWIPConnectionManager *pcm, const char *hostname,
                           UA_Boolean validate) {
     UA_LOCK_ASSERT(&((UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop)->elMutex);
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     /* Get all the interface and IPv4/6 combinations for the configured hostname */
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
@@ -1088,7 +1088,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     char portStr[UA_MAXPORTSTR_LENGTH];
     struct addrinfo *info = NULL;
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     int error = getConnectionInfoFromParams(params, hostname,
                                             portStr, &info, el->eventLoop.logger);
     if(error < 0 || info == NULL) {
@@ -1143,7 +1143,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Error allocating memory for the socket, closing");
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
         UA_freeaddrinfo(info);
 #endif
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -1161,7 +1161,7 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
         if(res == UA_STATUSCODE_GOOD)
             break;
     }
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     UA_freeaddrinfo(info);
 #endif
     if(validate && res == UA_STATUSCODE_GOOD) {

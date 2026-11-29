@@ -39,15 +39,9 @@ static UA_KeyValueRestriction TCPConfigParameters[TCP_PARAMETERSSIZE] = {
     {{0, UA_STRING_STATIC("init-interface")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false}
 };
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
-#define TCP_HAS_DNS 1
-#else
-#define TCP_HAS_DNS 0
-#endif
-
 typedef struct {
     UA_RegisteredFD rfd;
-#if TCP_HAS_DNS
+#if UA_HAS_GETADDRINFO
     struct addrinfo *addresses;
     struct addrinfo *currentAddress; /* Retained until this attempt completes. */
 #endif
@@ -73,7 +67,7 @@ TCP_setNoNagle(UA_FD sockfd) {
 /* Candidate ownership belongs to the logical connection, not a socket. */
 static void
 TCP_clearCandidates(TCP_FD *conn) {
-#if TCP_HAS_DNS
+#if UA_HAS_GETADDRINFO
     if(conn->addresses)
         UA_freeaddrinfo(conn->addresses);
     conn->addresses = conn->currentAddress = NULL;
@@ -85,7 +79,7 @@ TCP_clearCandidates(TCP_FD *conn) {
 static void
 TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error) {
     UA_EventLoop *el = conn->rfd.es->eventLoop;
-#if TCP_HAS_DNS
+#if UA_HAS_GETADDRINFO
     struct addrinfo *ai = conn->currentAddress;
     if(ai) {
         UA_TCP_logAddress(el->logger, conn->rfd.connectionId,
@@ -108,7 +102,7 @@ TCP_logCandidate(TCP_FD *conn, UA_LogLevel level, const char *action, int error)
     }
 }
 
-#if TCP_HAS_DNS
+#if UA_HAS_GETADDRINFO
 static UA_FD
 TCP_tryNextAddress(TCP_FD *conn, UA_Boolean validate) {
     UA_EventLoop *el = conn->rfd.es->eventLoop;
@@ -161,7 +155,7 @@ TCP_retry(void *application, void *context) {
     TCP_FD *conn = (TCP_FD*)context;
     UA_LOCK(&el->elMutex);
     conn->rfd.dc.callback = NULL;
-#if TCP_HAS_DNS
+#if UA_HAS_GETADDRINFO
     UA_FD fd = TCP_tryNextAddress(conn, false);
     if(fd != UA_INVALID_FD) {
         UA_EventLoopLWIP_deregisterFD(el, &conn->rfd);
@@ -185,7 +179,7 @@ TCP_connectionError(UA_ConnectionManager *cm, TCP_FD *conn, int error) {
     UA_EventLoop *el = cm->eventSource.eventLoop;
     if(conn->rfd.listenEvents & UA_FDEVENT_OUT) {
         TCP_logCandidate(conn, UA_LOGLEVEL_DEBUG, "", error);
-#if TCP_HAS_DNS
+#if UA_HAS_GETADDRINFO
         if(conn->currentAddress->ai_next) {
             conn->rfd.dc.callback = TCP_retry;
             conn->rfd.dc.application = cm;
@@ -685,7 +679,7 @@ TCP_registerListenSockets(UA_LWIPConnectionManager *pcm, const char *hostname,
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     /* Create a string for the port */
     char portstr[6];
     mp_snprintf(portstr, sizeof(portstr), "%d", port);
@@ -981,7 +975,7 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
                     strchr(hostname, ':') ? "[" : "", hostname,
                     strchr(hostname, ':') ? "]" : "", portStr);
 
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#if UA_HAS_GETADDRINFO
     /* Create the socket description from the connectString
      * TODO: Make this non-blocking */
     struct addrinfo hints, *info;
