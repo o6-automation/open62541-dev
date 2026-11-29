@@ -12,8 +12,14 @@
 #include <open62541/plugin/eventloop.h>
 #include <inttypes.h>
 
-#ifdef UA_ARCHITECTURE_ZEPHYR
-#include <zephyr/net/socket.h>
+#if defined(UA_ARCHITECTURE_LWIP)
+# include <lwip/sockets.h>
+#elif defined(UA_ARCHITECTURE_ZEPHYR)
+# include <zephyr/net/socket.h>
+#elif defined(UA_ARCHITECTURE_WIN32)
+# include <winsock2.h>
+#else
+# include <sys/socket.h>
 #endif
 
 /* Utility definitions to be used in EventLoop implementations.
@@ -32,7 +38,6 @@ UA_EventLoopCommon_allocStaticBuffer(UA_KeyValueMap *params,
                                      UA_ByteString *buf);
 
 /* Log a numeric TCP address without performing a DNS lookup. */
-struct sockaddr;
 void
 UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
                   const char *action, const struct sockaddr *address,
