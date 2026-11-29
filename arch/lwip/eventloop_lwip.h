@@ -164,7 +164,24 @@ lwip_gethostname(char *name, size_t len) {
 #define UA_inet_ntop lwip_inet_ntop
 
 #if LWIP_DNS
-#define UA_getaddrinfo lwip_getaddrinfo
+/* lwIP returns sizeof(sockaddr_storage), while its bind/connect/sendto
+ * require the exact family size (notably with external POSIX headers). */
+static UA_INLINE int
+UA_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
+               struct addrinfo **result) {
+    int ret = lwip_getaddrinfo(node, service, hints, result);
+    if(ret != 0)
+        return ret;
+    for(struct addrinfo *ai = *result; ai; ai = ai->ai_next) {
+        if(ai->ai_family == AF_INET)
+            ai->ai_addrlen = sizeof(struct sockaddr_in);
+#if LWIP_IPV6
+        else if(ai->ai_family == AF_INET6)
+            ai->ai_addrlen = sizeof(struct sockaddr_in6);
+#endif
+    }
+    return 0;
+}
 #define UA_freeaddrinfo lwip_freeaddrinfo
 #elif defined(UA_ARCHITECTURE_POSIX)
 #include <netdb.h>
