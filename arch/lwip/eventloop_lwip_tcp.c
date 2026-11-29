@@ -12,7 +12,6 @@
 
 #if defined(UA_ARCHITECTURE_LWIP)
 
-
 /* Configuration parameters */
 #define TCP_MANAGERPARAMS 2
 
@@ -46,7 +45,7 @@ static UA_KeyValueRestriction TCPConfigParameters[TCP_PARAMETERSSIZE] = {
 #define TCP_HAS_DNS 0
 #endif
 
-typedef struct TCP_FD {
+typedef struct {
     UA_RegisteredFD rfd;
 #if TCP_HAS_DNS
     struct addrinfo *addresses;
@@ -146,6 +145,7 @@ TCP_tryNextAddress(TCP_FD *conn, UA_Boolean validate) {
         UA_LOG_WARNING(conn->rfd.es->eventLoop->logger, UA_LOGCATEGORY_NETWORK,
                        "TCP %" PRIuPTR " | Could not connect: all resolved addresses failed",
                        conn->rfd.connectionId);
+    TCP_clearCandidates(conn);
     return UA_INVALID_FD;
 }
 #endif
@@ -275,7 +275,7 @@ getSockError(TCP_FD *conn) {
     int error = 0;
     socklen_t errlen = sizeof(int);
     int err = UA_getsockopt(conn->rfd.fd, SOL_SOCKET, SO_ERROR, &error, &errlen);
-    return (err == 0) ? error : err;
+    return (err == 0) ? error : UA_ERRNO;
 }
 
 /* Gets called when a connection socket opens, receives data or closes */
@@ -816,61 +816,57 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
     (void)el;
-    UA_LOCK(&el->elMutex);
-    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
-    UA_FD socket = conn ? conn->rfd.fd : UA_INVALID_FD;
-    UA_UNLOCK(&el->elMutex);
-    if(socket == UA_INVALID_FD) {
-        UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
-        return UA_STATUSCODE_BADCONNECTIONCLOSED;
-    }
-
-    /* Prevent OS signals when sending to a closed socket */
-    int flags = MSG_NOSIGNAL;
-
-    struct pollfd tmp_poll_fd;
-    tmp_poll_fd.fd = socket;
-    tmp_poll_fd.events = UA_POLLOUT;
-
-    /* Send the full buffer. This may require several calls to send */
+    int error = 0;
+    struct pollfd pollFd = {0};
+    pollFd.events = UA_POLLOUT;
     size_t nWritten = 0;
     do {
-        ssize_t n = 0;
-        do {
-            UA_LOG_TRACE(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                         "TCP %" PRIuPTR " | Attempting to send", connectionId);
-            size_t bytes_to_send = buf->length - nWritten;
-            n = UA_send(socket,
-                        (const char*)buf->data + nWritten,
-                        bytes_to_send, flags);
-            if(n < 0) {
-                /* An error we cannot recover from? */
-                if(UA_ERRNO != UA_INTERRUPTED && UA_ERRNO != UA_WOULDBLOCK &&
-                   UA_ERRNO != UA_AGAIN && UA_ERRNO != UA_INPROGRESS)
-                    goto shutdown;
-
-                /* Poll for the socket resources to become available and retry
-                 * (blocking) */
-                int poll_ret;
-                do {
-                    poll_ret = UA_poll(&tmp_poll_fd, 1, 100);
-                    if(poll_ret < 0 && UA_ERRNO != UA_INTERRUPTED)
-                        goto shutdown;
-                } while(poll_ret <= 0);
+        /* Keep lookup and the non-blocking send together. A concurrent close
+         * must not redirect this send to a reused descriptor. Recheck after
+         * every wait; never hold the event-loop lock while waiting. */
+        UA_LOCK(&el->elMutex);
+        TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
+        if(!conn || conn->rfd.dc.callback ||
+           conn->rfd.eventSourceCB != TCP_connectionSocketCallback ||
+           conn->rfd.listenEvents != UA_FDEVENT_IN) {
+            UA_UNLOCK(&el->elMutex);
+            UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
+            return UA_STATUSCODE_BADCONNECTIONCLOSED;
+        }
+        pollFd.fd = conn->rfd.fd;
+        UA_LOG_TRACE(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | Attempting to send", connectionId);
+        ssize_t n = UA_send(pollFd.fd, (const char*)buf->data + nWritten,
+                            (buf->length - nWritten), MSG_NOSIGNAL);
+        error = UA_ERRNO;
+        UA_UNLOCK(&el->elMutex);
+        if(n < 0) {
+            if(error == UA_INTERRUPTED)
+                continue;
+            if(error != UA_WOULDBLOCK && error != UA_AGAIN && error != UA_INPROGRESS)
+                goto shutdown;
+            /* Wait for send capacity, then revalidate the connection. */
+            int ready = UA_poll(&pollFd, 1, 100);
+            if(ready < 0 && UA_ERRNO != UA_INTERRUPTED) {
+                error = UA_ERRNO;
+                goto shutdown;
             }
-        } while(n < 0);
+            continue;
+        }
+        if(n == 0 && nWritten < buf->length) {
+            error = EPIPE;
+            goto shutdown;
+        }
         nWritten += (size_t)n;
     } while(nWritten < buf->length);
 
-    /* Free the buffer */
     UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_GOOD;
 
  shutdown:
-    UA_LOG_SOCKET_ERRNO_WRAP(
-       UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
-                    "TCP %" PRIuPTR " | Send failed with error %s",
-                    connectionId, errno_str));
+    UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                   "TCP %" PRIuPTR " | Send failed: %s (%d)",
+                   connectionId, strerror(error), error);
     TCP_shutdownConnection(cm, connectionId);
     UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_BADCONNECTIONCLOSED;

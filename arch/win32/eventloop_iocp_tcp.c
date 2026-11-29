@@ -663,9 +663,8 @@ connectNextAddress(UA_TCPConnectionIOCP *connection) {
         if(UA_IOCP_associateSocket(rs->manager->eventLoop, rs) != UA_STATUSCODE_GOOD)
             continue;
         UA_StatusCode result = submitConnect(connection, ai->ai_addr, (int)ai->ai_addrlen);
-        if(result == UA_STATUSCODE_GOOD) {
+        if(result == UA_STATUSCODE_GOOD)
             return result;
-        }
     }
     return UA_STATUSCODE_BADCONNECTIONREJECTED;
 }
@@ -1080,7 +1079,7 @@ openActive(UA_TCPConnectionManagerIOCP *manager,
                  UA_CONNECTIONSTATE_OPENING,
                  &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
         if(connection->registeredSocket.state == UA_IOCP_SOCKET_CLOSING) {
-            result = UA_STATUSCODE_BADCONNECTIONCLOSED;
+            result = UA_STATUSCODE_GOOD; /* OPENING already transferred ownership. */
             break;
         }
         result = submitConnect(connection,

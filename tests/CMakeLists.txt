@@ -327,6 +327,7 @@ endif()
 ua_add_test(check_eventloop_udp.c)
 if(UA_ARCHITECTURE_POSIX AND NOT UA_ARCHITECTURE_LWIP)
     ua_add_test(check_eventloop_udp_dns.c)
+    ua_add_test(check_eventloop_tcp_candidates.c)
 endif()
 
 if(UA_ARCHITECTURE_LWIP AND UA_ARCHITECTURE_POSIX)

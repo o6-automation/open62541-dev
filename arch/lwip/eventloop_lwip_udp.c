@@ -1112,12 +1112,10 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
              "UDP\t| Open a connection to \"%s\" on port %s", hostname, portStr);
 
-    info = (struct addrinfo*)UA_calloc(1, sizeof(struct addrinfo));
-#if UA_IPV6
-    info->ai_family = AF_UNSPEC; /* Allow IPv4 and IPv6 */
-#else
-    info->ai_family = AF_INET;   /* IPv4 only */
-#endif
+    /* Literal IPv4 needs no resolver allocation. Keep its description local. */
+    struct addrinfo literal = {0};
+    info = &literal;
+    info->ai_family = AF_INET;
     info->ai_socktype = SOCK_DGRAM;
     info->ai_protocol = IPPROTO_UDP;
 
@@ -1145,6 +1143,9 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "UDP\t| Error allocating memory for the socket, closing");
+#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+        UA_freeaddrinfo(info);
+#endif
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
 
@@ -1162,8 +1163,6 @@ UDP_openSendConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *para
     }
 #if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
     UA_freeaddrinfo(info);
-#else
-    UA_free(info);
 #endif
     if(validate && res == UA_STATUSCODE_GOOD) {
         UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,

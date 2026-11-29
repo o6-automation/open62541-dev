@@ -91,6 +91,7 @@ typedef struct {
     uintptr_t id;
     unsigned opening, established, closing, received;
     UA_Boolean cancel;
+    UA_Boolean checkSend;
 } Connection;
 
 static void
@@ -104,6 +105,14 @@ callback(UA_ConnectionManager *cm, uintptr_t id, void *application, void **conte
     c->id = id;
     if(state == UA_CONNECTIONSTATE_OPENING) {
         c->opening++;
+        if(c->checkSend) {
+            UA_ByteString message = UA_BYTESTRING_NULL;
+            ck_assert_uint_eq(cm->allocNetworkBuffer(cm, id, &message, 4), UA_STATUSCODE_GOOD);
+            memcpy(message.data, "test", 4);
+            ck_assert_uint_eq(cm->sendWithConnection(cm, id, &UA_KEYVALUEMAP_NULL, &message),
+                              UA_STATUSCODE_BADCONNECTIONCLOSED);
+            ck_assert_ptr_null(message.data);
+        }
         if(c->cancel)
             ck_assert_uint_eq(cm->closeConnection(cm, id), UA_STATUSCODE_GOOD);
     } else if(state == UA_CONNECTIONSTATE_ESTABLISHED) {
@@ -123,7 +132,7 @@ pump(UA_EventLoop *el, unsigned iterations) {
 
 /* Test both resolver orders without assuming localhost prefers either family.
  * Modes: IPv4, IPv6, refusal, immediate cancellation, pending cancellation,
- * shutdown while pending, literal IPv4/IPv6, concurrent fallback, and counter wraparound. */
+ * shutdown while pending, literal IPv4/IPv6, concurrent fallback, counter wraparound, and send-state checks. */
 START_TEST(dnsFallback) {
     LogCapture capture = {0};
     UA_Logger logger = {captureLog, &capture, NULL};
@@ -161,7 +170,7 @@ START_TEST(dnsFallback) {
     a6.sin6_port = a4.sin_port;
     ck_assert_int_eq(bind(v6, (struct sockaddr*)&a6, sizeof(a6)), 0);
     int family = (_i == 1 || _i == 7) ? AF_INET6 : AF_INET;
-    if(_i >= 8) {
+    if(_i == 8 || _i == 9) {
         struct addrinfo hints, *addresses = NULL;
         memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_UNSPEC;
@@ -192,8 +201,9 @@ START_TEST(dnsFallback) {
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"), &port, &UA_TYPES[UA_TYPES_UINT16]);
     if(_i == 9)
         ((TestManager*)cm)->connectionIdCounter = UINTPTR_MAX - 1;
-    Connection c = {0, 0, 0, 0, 0, false};
+    Connection c = {0};
     c.cancel = (_i == 3);
+    c.checkSend = (_i == 10);
     ck_assert_uint_eq(cm->openConnection(cm, &params, &c, NULL, callback), UA_STATUSCODE_GOOD);
     if(_i == 4 || _i == 5) {
         pump(el, 2);
@@ -211,7 +221,7 @@ START_TEST(dnsFallback) {
         /* Send through the ID originally returned by OPENING, after fallback. */
         TestSocket accepted = accept(family == AF_INET ? v4 : v6, NULL, NULL);
         ck_assert(accepted != INVALID_TEST_SOCKET);
-        if(_i >= 8) {
+        if(_i == 8 || _i == 9) {
             /* Multiple records change sockets, then leave the tree in an order
              * unrelated to either their addresses or descriptor numbers. */
             Connection others[15];
@@ -249,7 +259,7 @@ START_TEST(dnsFallback) {
                 ck_assert_uint_eq(cm->closeConnection(cm, others[j].id), UA_STATUSCODE_BADNOTFOUND);
             }
             /* A newly allocated connection must not revive a closed ID. */
-            Connection replacement = {0, 0, 0, 0, 0, false};
+            Connection replacement = {0};
             ck_assert_uint_eq(cm->openConnection(cm, &params, &replacement, NULL,
                                                  callback), UA_STATUSCODE_GOOD);
             for(unsigned n = 0; n < 1000 && !replacement.established && !replacement.closing; ++n)
@@ -285,6 +295,14 @@ START_TEST(dnsFallback) {
         ck_assert_uint_eq(c.received, 4);
         ck_assert_uint_eq(c.closing, 0);
         ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
+        if(c.checkSend) {
+            UA_ByteString closedMessage = UA_BYTESTRING_NULL;
+            ck_assert_uint_eq(cm->allocNetworkBuffer(cm, c.id, &closedMessage, 4), UA_STATUSCODE_GOOD);
+            memcpy(closedMessage.data, "test", 4);
+            ck_assert_uint_eq(cm->sendWithConnection(cm, c.id, &UA_KEYVALUEMAP_NULL, &closedMessage),
+                              UA_STATUSCODE_BADCONNECTIONCLOSED);
+            ck_assert_ptr_null(closedMessage.data);
+        }
         closeSocket(accepted);
     }
     UA_KeyValueMap_clear(&params);
@@ -318,7 +336,7 @@ int main(void) {
     Suite *suite = suite_create("TCP DNS fallback");
     TCase *tc = tcase_create("dual stack");
     tcase_set_timeout(tc, 20);
-    tcase_add_loop_test(tc, dnsFallback, 0, 10);
+    tcase_add_loop_test(tc, dnsFallback, 0, 11);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_run_all(runner, CK_NORMAL);
