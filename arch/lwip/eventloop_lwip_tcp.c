@@ -179,30 +179,20 @@ TCP_retry(void *application, void *context) {
     UA_UNLOCK(&el->elMutex);
 }
 
-static UA_Boolean
-TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
-#if TCP_HAS_DNS
-    if(conn->currentAddress && conn->currentAddress->ai_next && !conn->rfd.dc.callback) {
-        UA_EventLoop *el = cm->eventSource.eventLoop;
-        conn->rfd.dc.callback = TCP_retry;
-        conn->rfd.dc.application = cm;
-        conn->rfd.dc.context = conn;
-        el->addDelayedCallback(el, &conn->rfd.dc);
-        return true;
-    }
-#else
-    (void)cm;
-    (void)conn;
-#endif
-    return false;
-}
-
 static void
 TCP_connectionError(UA_ConnectionManager *cm, TCP_FD *conn, int error) {
     if(conn->rfd.listenEvents & UA_FDEVENT_OUT) {
         TCP_logCandidate(conn, UA_LOGLEVEL_DEBUG, "", error);
-        if(TCP_scheduleRetry(cm, conn))
+#if TCP_HAS_DNS
+        if(conn->currentAddress->ai_next) {
+            conn->rfd.dc.callback = TCP_retry;
+            conn->rfd.dc.application = cm;
+            conn->rfd.dc.context = conn;
+            cm->eventSource.eventLoop->addDelayedCallback(cm->eventSource.eventLoop,
+                                                         &conn->rfd.dc);
             return;
+        }
+#endif
         UA_LOG_WARNING(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
                        "TCP %" PRIuPTR " | Could not connect: all resolved addresses failed",
                        conn->rfd.connectionId);
