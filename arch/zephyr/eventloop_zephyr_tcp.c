@@ -38,9 +38,6 @@ static UA_KeyValueRestriction tcpConnectionParams[TCP_PARAMETERSSIZE] = {
 
 typedef struct TCP_FD {
     UA_RegisteredFD rfd;
-    ZIP_ENTRY(TCP_FD) idEntry;
-    uintptr_t id;
-    UA_UInt64 connectTimer;
 #if TCP_HAS_DNS
     UA_addrinfo *addresses;
     UA_addrinfo *nextAddress;
@@ -51,33 +48,7 @@ typedef struct TCP_FD {
     void *context;
 } TCP_FD;
 
-typedef ZIP_HEAD(TCP_IDTree, TCP_FD) TCP_IDTree;
-static enum ZIP_CMP
-TCP_compareId(const uintptr_t *a, const uintptr_t *b) {
-    return (*a == *b) ? ZIP_CMP_EQ : ((*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE);
-}
-ZIP_FUNCTIONS(TCP_IDTree, TCP_FD, idEntry, uintptr_t, id, TCP_compareId)
-
-typedef struct {
-    UA_ZephyrConnectionManager base;
-    TCP_IDTree connections;
-} TCP_Manager;
-
-static void
-TCP_insertId(UA_ZephyrConnectionManager *pcm, TCP_FD *conn) {
-    conn->id = (uintptr_t)conn;
-    ZIP_INSERT(TCP_IDTree, &((TCP_Manager*)pcm)->connections, conn);
-}
-
-static void
-TCP_removeId(UA_ZephyrConnectionManager *pcm, TCP_FD *conn) {
-    ZIP_REMOVE(TCP_IDTree, &((TCP_Manager*)pcm)->connections, conn);
-}
-
-static TCP_FD *
-TCP_findId(UA_ZephyrConnectionManager *pcm, uintptr_t id) {
-    return ZIP_FIND(TCP_IDTree, &((TCP_Manager*)pcm)->connections, &id);
-}
+#include "../common/eventloop_tcp_tree.h"
 
 static void TCP_clearCandidates(TCP_FD *conn);
 static UA_Boolean TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn);
@@ -98,11 +69,6 @@ TCP_setNoNagle(UA_fd sockfd) {
 /* Candidate ownership belongs to the logical connection, not a socket. */
 static void
 TCP_clearCandidates(TCP_FD *conn) {
-    UA_EventLoop *el = conn->rfd.es->eventLoop;
-    if(conn->connectTimer) {
-        el->removeTimer(el, conn->connectTimer);
-        conn->connectTimer = 0;
-    }
 #if TCP_HAS_DNS
     if(conn->addresses)
         UA_freeaddrinfo(conn->addresses);
@@ -135,8 +101,6 @@ TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
 }
 #endif
 
-static void TCP_armConnectTimer(TCP_FD *conn);
-
 /* Deferred so events already collected for the old socket cannot be mistaken
  * for activity on its replacement. The application sees the same connection ID. */
 static void
@@ -150,12 +114,9 @@ TCP_retry(void *application, void *context) {
     UA_fd fd = TCP_nextSocket(conn, false);
     if(fd != UA_INVALID_FD) {
         UA_EventLoopZephyr_deregisterFD(el, &conn->rfd);
-        ZIP_REMOVE(UA_FDTree, &pcm->fds, &conn->rfd);
         UA_close(conn->rfd.fd);
         conn->rfd.fd = fd;
-        ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
         if(UA_EventLoopZephyr_registerFD(el, &conn->rfd) == UA_STATUSCODE_GOOD) {
-            TCP_armConnectTimer(conn);
             UA_UNLOCK(&el->elMutex);
             return;
         }
@@ -170,10 +131,6 @@ TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
 #if TCP_HAS_DNS
     if(conn->nextAddress && !conn->rfd.dc.callback) {
         UA_EventLoop *el = cm->eventSource.eventLoop;
-        if(conn->connectTimer) {
-            el->removeTimer(el, conn->connectTimer);
-            conn->connectTimer = 0;
-        }
         conn->rfd.dc.callback = TCP_retry;
         conn->rfd.dc.application = cm;
         conn->rfd.dc.context = conn;
@@ -185,33 +142,6 @@ TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
     (void)conn;
 #endif
     return false;
-}
-
-static void
-TCP_connectTimeout(void *application, void *context) {
-    UA_ConnectionManager *cm = (UA_ConnectionManager*)application;
-    UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)cm->eventSource.eventLoop;
-    TCP_FD *conn = (TCP_FD*)context;
-    (void)el;
-    UA_LOCK(&el->elMutex);
-    conn->connectTimer = 0;
-    TCP_scheduleRetry(cm, conn);
-    UA_UNLOCK(&el->elMutex);
-}
-
-static void
-TCP_armConnectTimer(TCP_FD *conn) {
-#if TCP_HAS_DNS
-    if(conn->nextAddress) {
-        UA_EventLoop *el = conn->rfd.es->eventLoop;
-        if(el->addTimer(el, TCP_connectTimeout, conn->rfd.es, conn,
-                       2000, NULL, UA_TIMERPOLICY_ONCE,
-                       &conn->connectTimer) != UA_STATUSCODE_GOOD)
-            TCP_shutdown((UA_ConnectionManager*)conn->rfd.es, conn);
-    }
-#else
-    (void)conn;
-#endif
 }
 
 /* Test if the ConnectionManager can be stopped */
@@ -249,14 +179,13 @@ TCP_delayedClose(void *application, void *context) {
     UA_EventLoopZephyr_deregisterFD(el, &conn->rfd);
 
     /* Deregister internally */
-    ZIP_REMOVE(UA_FDTree, &pcm->fds, &conn->rfd);
-    TCP_removeId(pcm, conn);
+    TCP_removeConnection(&pcm->fds, &conn->rfd);
     UA_assert(pcm->fdsSize > 0);
     pcm->fdsSize--;
 
     /* Signal closing to the application */
     UA_UNLOCK(&el->elMutex);
-    conn->applicationCB(cm, conn->id,
+    conn->applicationCB(cm, (uintptr_t)conn,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_CLOSING,
                         &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -340,7 +269,7 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
 
         /* A new socket has opened. Signal it to the application. */
         UA_UNLOCK(&el->elMutex);
-        conn->applicationCB(cm, conn->id,
+        conn->applicationCB(cm, (uintptr_t)conn,
                             conn->application, &conn->context,
                             UA_CONNECTIONSTATE_ESTABLISHED,
                             &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -383,7 +312,7 @@ TCP_connectionSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn,
     /* Callback to the application layer */
     response.length = (size_t)ret; /* Set the length of the received buffer */
     UA_UNLOCK(&el->elMutex);
-    conn->applicationCB(cm, conn->id,
+    conn->applicationCB(cm, (uintptr_t)conn,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_ESTABLISHED,
                         &UA_KEYVALUEMAP_NULL, response);
@@ -482,8 +411,7 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
     }
 
     /* Register internally in the EventSource */
-    ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
-    TCP_insertId(pcm, newConn);
+    TCP_insertConnection(&pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
     /* Forward the remote hostname to the application */
@@ -498,7 +426,7 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
 
     /* The socket has opened. Signal it to the application. */
     UA_UNLOCK(&el->elMutex);
-    newConn->applicationCB(cm, newConn->id,
+    newConn->applicationCB(cm, (uintptr_t)newConn,
                            newConn->application, &newConn->context,
                            UA_CONNECTIONSTATE_ESTABLISHED,
                            &kvm, UA_BYTESTRING_NULL);
@@ -672,8 +600,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
     }
 
     /* Register internally */
-    ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
-    TCP_insertId(pcm, newConn);
+    TCP_insertConnection(&pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
 
     /* Set up the callback parameters */
@@ -687,7 +614,7 @@ TCP_registerListenSocket(UA_ZephyrConnectionManager *pcm, UA_addrinfo *ai,
 
     /* Announce the listen-socket in the application */
     UA_UNLOCK(&el->elMutex);
-    connectionCallback(&pcm->cm, newConn->id,
+    connectionCallback(&pcm->cm, (uintptr_t)newConn,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_ESTABLISHED,
                        &paramMap, UA_BYTESTRING_NULL);
@@ -792,7 +719,7 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr *)cm->eventSource.eventLoop;
     UA_LOCK(&el->elMutex);
 
-    TCP_FD *conn = TCP_findId(pcm, connectionId);
+    TCP_FD *conn = (TCP_FD*)TCP_findConnection(&pcm->fds, connectionId);
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "TCP\t| Cannot close TCP connection %u - not found",
@@ -814,7 +741,7 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_EventLoopZephyr *el = (UA_EventLoopZephyr*)cm->eventSource.eventLoop;
     (void)el;
     UA_LOCK(&el->elMutex);
-    TCP_FD *conn = TCP_findId(pcm, connectionId);
+    TCP_FD *conn = (TCP_FD*)TCP_findConnection(&pcm->fds, connectionId);
     UA_fd socket = conn ? conn->rfd.fd : UA_INVALID_FD;
     UA_UNLOCK(&el->elMutex);
     if(socket == UA_INVALID_FD) {
@@ -1027,10 +954,8 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
     }
 
     /* Register internally in the EventSource */
-    ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
-    TCP_insertId(pcm, newConn);
+    TCP_insertConnection(&pcm->fds, &newConn->rfd);
     pcm->fdsSize++;
-    TCP_armConnectTimer(newConn);
 
     UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                 "TCP %u\t| Opening a connection to \"%s\" on port %s",
@@ -1038,7 +963,7 @@ TCP_openActiveConnection(UA_ZephyrConnectionManager *pcm, const UA_KeyValueMap *
 
     /* Signal the new connection to the application as asynchronously opening */
     UA_UNLOCK(&el->elMutex);
-    connectionCallback(&pcm->cm, newConn->id,
+    connectionCallback(&pcm->cm, (uintptr_t)newConn,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_OPENING, &UA_KEYVALUEMAP_NULL,
                        UA_BYTESTRING_NULL);
@@ -1193,7 +1118,7 @@ static const char *tcpName = "tcp";
 UA_ConnectionManager *
 UA_ConnectionManager_new_Zephyr_TCP(const UA_String eventSourceName) {
     UA_ZephyrConnectionManager *cm = (UA_ZephyrConnectionManager*)
-        UA_calloc(1, sizeof(TCP_Manager));
+        UA_calloc(1, sizeof(UA_ZephyrConnectionManager));
     if(!cm)
         return NULL;
 

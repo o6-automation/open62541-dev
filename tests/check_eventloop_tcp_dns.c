@@ -65,7 +65,7 @@ pump(UA_EventLoop *el, unsigned iterations) {
 
 /* Test both resolver orders without assuming localhost prefers either family.
  * Modes: IPv4, IPv6, refusal, immediate cancellation, pending cancellation,
- * shutdown while pending, stalled first candidate, literal IPv4, literal IPv6, cancellation after fallback. */
+ * shutdown while pending, literal IPv4/IPv6, and concurrent fallback. */
 START_TEST(dnsFallback) {
     UA_EventLoop *el = newLoop(UA_Log_Stdout);
     ck_assert_ptr_nonnull(el);
@@ -74,6 +74,7 @@ START_TEST(dnsFallback) {
     ck_assert_ptr_nonnull(cm);
     ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(cm->closeConnection(cm, 1), UA_STATUSCODE_BADNOTFOUND);
 
     TestSocket v4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     TestSocket v6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
@@ -90,10 +91,8 @@ START_TEST(dnsFallback) {
 
 #if defined(_WIN32)
     int size = sizeof(a4);
-
 #else
     socklen_t size = sizeof(a4);
-
 #endif
     ck_assert_int_eq(getsockname(v4, (struct sockaddr*)&a4, &size), 0);
     struct sockaddr_in6 a6;
@@ -102,8 +101,8 @@ START_TEST(dnsFallback) {
     a6.sin6_addr = in6addr_loopback;
     a6.sin6_port = a4.sin_port;
     ck_assert_int_eq(bind(v6, (struct sockaddr*)&a6, sizeof(a6)), 0);
-    int family = (_i == 1 || _i == 8) ? AF_INET6 : AF_INET;
-    if(_i == 6) {
+    int family = (_i == 1 || _i == 7) ? AF_INET6 : AF_INET;
+    if(_i == 8) {
         struct addrinfo hints, *addresses = NULL;
         memset(&hints, 0, sizeof(hints));
         hints.ai_family = AF_UNSPEC;
@@ -113,10 +112,10 @@ START_TEST(dnsFallback) {
         family = addresses->ai_family == AF_INET ? AF_INET6 : AF_INET;
         freeaddrinfo(addresses);
     }
-    UA_Boolean success = (_i < 2 || (_i >= 6 && _i <= 8));
+    UA_Boolean success = (_i < 2 || _i >= 6);
     if(success)
-        ck_assert_int_eq(listen(family == AF_INET ? v4 : v6, 8), 0);
-    if(_i < 4 || (_i > 6 && _i != 9)) {
+        ck_assert_int_eq(listen(family == AF_INET ? v4 : v6, 32), 0);
+    if(_i < 4 || _i >= 6) {
         if(!success || family != AF_INET) {
             closeSocket(v4);
             v4 = INVALID_TEST_SOCKET;
@@ -128,16 +127,15 @@ START_TEST(dnsFallback) {
     }
 
     UA_UInt16 port = ntohs(a4.sin_port);
-    UA_String hostname = UA_STRING(_i == 7 ? "127.0.0.1" : _i == 8 ? "::1" : "localhost");
+    UA_String hostname = UA_STRING(_i == 6 ? "127.0.0.1" : _i == 7 ? "::1" : "localhost");
     UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "address"), &hostname, &UA_TYPES[UA_TYPES_STRING]);
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"), &port, &UA_TYPES[UA_TYPES_UINT16]);
     Connection c = {0, 0, 0, 0, 0, false};
     c.cancel = (_i == 3);
     ck_assert_uint_eq(cm->openConnection(cm, &params, &c, NULL, callback), UA_STATUSCODE_GOOD);
-    UA_KeyValueMap_clear(&params);
-    if(_i == 4 || _i == 5 || _i == 9) {
-        pump(el, _i == 9 ? 210 : 2);
+    if(_i == 4 || _i == 5) {
+        pump(el, 2);
         if(_i == 5)
             el->stop(el);
         else if(!c.closing)
@@ -152,6 +150,34 @@ START_TEST(dnsFallback) {
         /* Send through the ID originally returned by OPENING, after fallback. */
         TestSocket accepted = accept(family == AF_INET ? v4 : v6, NULL, NULL);
         ck_assert(accepted != INVALID_TEST_SOCKET);
+        if(_i == 8) {
+            /* Multiple records change sockets, then leave the tree in an order
+             * unrelated to either their addresses or descriptor numbers. */
+            Connection others[15];
+            memset(others, 0, sizeof(others));
+            for(unsigned j = 0; j < 15; ++j)
+                ck_assert_uint_eq(cm->openConnection(cm, &params, &others[j], NULL,
+                                                     callback), UA_STATUSCODE_GOOD);
+            for(unsigned j = 0; j < 15; ++j) {
+                for(unsigned n = 0; n < 1000 && !others[j].established && !others[j].closing; ++n)
+                    pump(el, 1);
+                ck_assert_uint_eq(others[j].opening, 1);
+                ck_assert_uint_eq(others[j].established, 1);
+                ck_assert_uint_eq(others[j].closing, 0);
+                ck_assert(others[j].id != c.id);
+                for(unsigned k = 0; k < j; ++k)
+                    ck_assert(others[j].id != others[k].id);
+            }
+            for(unsigned j = 0; j < 15; ++j)
+                ck_assert_uint_eq(cm->closeConnection(cm, others[(j * 7) % 15].id),
+                                  UA_STATUSCODE_GOOD);
+            for(unsigned j = 0; j < 15; ++j) {
+                for(unsigned n = 0; n < 1000 && !others[j].closing; ++n)
+                    pump(el, 1);
+                ck_assert_uint_eq(others[j].closing, 1);
+                ck_assert_uint_eq(cm->closeConnection(cm, others[j].id), UA_STATUSCODE_BADNOTFOUND);
+            }
+        }
         UA_ByteString message = UA_BYTESTRING_NULL;
         ck_assert_uint_eq(cm->allocNetworkBuffer(cm, c.id, &message, 4), UA_STATUSCODE_GOOD);
         memcpy(message.data, "test", 4);
@@ -171,15 +197,19 @@ START_TEST(dnsFallback) {
         for(unsigned i = 0; i < 100 && c.received != 4; ++i)
             pump(el, 1);
         ck_assert_uint_eq(c.received, 4);
-        pump(el, 210); /* Cancelled candidate timer must not close the winner. */
         ck_assert_uint_eq(c.closing, 0);
         ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
         closeSocket(accepted);
     }
+    UA_KeyValueMap_clear(&params);
     el->stop(el);
     for(unsigned i = 0; i < 1000 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
         pump(el, 1);
     ck_assert_uint_eq(c.closing, 1);
+    ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_BADNOTFOUND);
+    UA_ByteString stale = UA_BYTESTRING_NULL;
+    ck_assert_uint_eq(cm->allocNetworkBuffer(cm, c.id, &stale, 4), UA_STATUSCODE_GOOD);
+    ck_assert(cm->sendWithConnection(cm, c.id, &UA_KEYVALUEMAP_NULL, &stale) != UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
     if(v4 != INVALID_TEST_SOCKET)
@@ -192,7 +222,7 @@ int main(void) {
     Suite *suite = suite_create("TCP DNS fallback");
     TCase *tc = tcase_create("dual stack");
     tcase_set_timeout(tc, 20);
-    tcase_add_loop_test(tc, dnsFallback, 0, 10);
+    tcase_add_loop_test(tc, dnsFallback, 0, 9);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_run_all(runner, CK_NORMAL);

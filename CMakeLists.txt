@@ -1179,6 +1179,7 @@ if(UA_ARCHITECTURE_LWIP)
             ${PROJECT_SOURCE_DIR}/arch/common/eventloop_common.h
             ${PROJECT_SOURCE_DIR}/arch/common/eventloop_common.c
             ${PROJECT_SOURCE_DIR}/arch/lwip/eventloop_lwip.h
+            ${PROJECT_SOURCE_DIR}/arch/common/eventloop_tcp_tree.h
             ${PROJECT_SOURCE_DIR}/arch/lwip/eventloop_lwip.c
             ${PROJECT_SOURCE_DIR}/arch/lwip/eventloop_lwip_tcp.c
             ${PROJECT_SOURCE_DIR}/arch/lwip/eventloop_lwip_udp.c)
@@ -1190,6 +1191,7 @@ elseif(UA_ARCHITECTURE_ZEPHYR)
          ${PROJECT_SOURCE_DIR}/arch/common/eventloop_common.h
          ${PROJECT_SOURCE_DIR}/arch/common/eventloop_common.c
          ${PROJECT_SOURCE_DIR}/arch/zephyr/eventloop_zephyr.h
+         ${PROJECT_SOURCE_DIR}/arch/common/eventloop_tcp_tree.h
          ${PROJECT_SOURCE_DIR}/arch/zephyr/eventloop_zephyr.c
          ${PROJECT_SOURCE_DIR}/arch/zephyr/eventloop_zephyr_tcp.c)
 elseif(UA_ARCHITECTURE_WIN32)
@@ -1212,6 +1214,7 @@ elseif(UA_ARCHITECTURE_POSIX OR UA_ENABLE_AMALGAMATION)
          ${PROJECT_SOURCE_DIR}/arch/common/eventloop_common.h
          ${PROJECT_SOURCE_DIR}/arch/common/eventloop_common.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix.h
+         ${PROJECT_SOURCE_DIR}/arch/common/eventloop_tcp_tree.h
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_tcp.c
          ${PROJECT_SOURCE_DIR}/arch/posix/eventloop_posix_udp.c
