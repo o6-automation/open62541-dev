@@ -321,6 +321,8 @@ ua_add_test(check_securechannel_unit.c)
 ua_add_test(check_timer.c)
 ua_add_test(check_eventloop.c)
 ua_add_test(check_eventloop_tcp.c)
+# A send to a peer that does not read must give up, not hang
+set_tests_properties(check_eventloop_tcp PROPERTIES TIMEOUT 60)
 ua_add_test(check_eventloop_udp.c)
 
 if(UA_ARCHITECTURE_LWIP AND UA_ARCHITECTURE_POSIX)

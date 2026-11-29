@@ -12,6 +12,15 @@
 #include <stdlib.h>
 #include <check.h>
 
+#if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #ifdef UA_ARCHITECTURE_WIN32
 # define UA_TEST_EVENTLOOP_NEW UA_EventLoop_new_WIN32
 # define UA_TEST_TCP_MANAGER_NEW UA_ConnectionManager_new_WIN32_TCP
@@ -415,6 +424,157 @@ START_TEST(listenTCPReuseRejectsDuplicateAndAllowsRestart) {
     ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
     el = NULL;
 } END_TEST
+
+/* A peer that connects and never reads. The server side of the connection is
+ * non-blocking, and a send that cannot go out gives up after the send-timeout
+ * instead of blocking the EventLoop forever. */
+static uintptr_t stallServerId;
+static UA_UInt16 stallPort;
+
+static void
+stallCallback(UA_ConnectionManager *manager, uintptr_t id, void *application,
+              void **context, UA_ConnectionState state,
+              const UA_KeyValueMap *params, UA_ByteString msg) {
+    (void)manager; (void)application; (void)context; (void)msg;
+    if(state == UA_CONNECTIONSTATE_CLOSING)
+        return;
+    const UA_UInt16 *port = (const UA_UInt16*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "listen-port"), &UA_TYPES[UA_TYPES_UINT16]);
+    if(port)
+        stallPort = *port;
+    if(state == UA_CONNECTIONSTATE_ESTABLISHED &&
+       UA_KeyValueMap_get(params, UA_QUALIFIEDNAME(0, "remote-address")))
+        stallServerId = id;
+}
+
+/* Start the EventLoop with the send-timeout, listen on a free port and
+ * connect a peer with a 4 kB receive buffer. Returns the peer's socket; the
+ * server side of the connection is stallServerId. */
+static int
+stallConnect(UA_UInt32 timeout) {
+    setupEL();
+    UA_KeyValueMap_setScalar(&cm->eventSource.params, UA_QUALIFIEDNAME(0, "send-timeout"),
+                             &timeout, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
+    UA_UInt16 port = 0;
+    UA_Boolean listen = true;
+    UA_String address = UA_STRING("127.0.0.1");
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"), &port, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "address"), &address, &UA_TYPES[UA_TYPES_STRING]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"), &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    stallPort = 0;
+    stallServerId = 0;
+    ck_assert_uint_eq(cm->openConnection(cm, &params, NULL, NULL, stallCallback),
+                      UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&params);
+    ck_assert_uint_ne(stallPort, 0);
+
+    int peer = socket(AF_INET, SOCK_STREAM, 0);
+    ck_assert_int_ge(peer, 0);
+    int rcvbuf = 4096;
+    setsockopt(peer, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvbuf, sizeof(rcvbuf));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(stallPort);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ck_assert_int_eq(connect(peer, (struct sockaddr*)&sa, sizeof(sa)), 0);
+    for(unsigned i = 0; i < 100 && stallServerId == 0; i++)
+        el->run(el, 10);
+    ck_assert_uint_ne(stallServerId, 0);
+    return peer;
+}
+
+static void
+stallTeardown(int peer) {
+    close(peer);
+    el->stop(el);
+    for(unsigned i = 0; i < 100 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
+        el->run(el, 1);
+    ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
+    ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
+    el = NULL;
+}
+
+START_TEST(sendTimeoutToPeerThatDoesNotRead) {
+    /* The peer never calls recv */
+    int peer = stallConnect(300);
+
+    /* Accepted sockets are non-blocking: Linux does not pass O_NONBLOCK on
+     * from the listen socket */
+    int fl = fcntl((int)stallServerId, F_GETFL, 0);
+    ck_assert(fl >= 0 && (fl & O_NONBLOCK) != 0);
+
+    /* Fill the peer's window until a send gives up */
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_DateTime failedAfter = 0;
+    for(unsigned i = 0; i < 1000 && res == UA_STATUSCODE_GOOD; i++) {
+        UA_ByteString buf;
+        ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallServerId, &buf, 1u << 16),
+                          UA_STATUSCODE_GOOD);
+        memset(buf.data, 'x', buf.length);
+        UA_DateTime t0 = UA_DateTime_nowMonotonic();
+        res = cm->sendWithConnection(cm, stallServerId, NULL, &buf);
+        failedAfter = UA_DateTime_nowMonotonic() - t0;
+    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADCONNECTIONCLOSED);
+    ck_assert_int_ge(failedAfter, 250 * UA_DATETIME_MSEC);
+    ck_assert_int_lt(failedAfter, 5 * UA_DATETIME_SEC);
+    stallTeardown(peer);
+} END_TEST
+
+/* A slow peer that keeps reading: the send-timeout bounds a send without
+ * progress, not a send that takes long. The peer pauses 150 ms between
+ * bursts of 1 MB, so a 12 MB send stalls again and again, each time for less
+ * than the 500 ms timeout, and takes well over twice the timeout in all
+ * (whatever the socket buffers hold). */
+#define SLOW_BURST (1u << 20)
+#define SLOW_TOTAL (12u << 20)
+
+typedef struct {
+    int fd;
+    size_t got;
+} SlowReader;
+
+static void *
+slowReader(void *arg) {
+    SlowReader *r = (SlowReader*)arg;
+    static char chunk[1u << 16];
+    while(r->got < SLOW_TOTAL) {
+        usleep(150 * 1000);
+        size_t burst = 0;
+        while(burst < SLOW_BURST && r->got < SLOW_TOTAL) {
+            ssize_t n = recv(r->fd, chunk, sizeof(chunk), 0);
+            if(n <= 0)
+                return NULL;
+            burst += (size_t)n;
+            r->got += (size_t)n;
+        }
+    }
+    return NULL;
+}
+
+START_TEST(sendTimeoutKeepsSlowPeer) {
+    int peer = stallConnect(500);
+    UA_ByteString buf;
+    ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallServerId, &buf, SLOW_TOTAL),
+                      UA_STATUSCODE_GOOD);
+    memset(buf.data, 'x', buf.length);
+    SlowReader r = {peer, 0};
+    pthread_t reader;
+    ck_assert_int_eq(pthread_create(&reader, NULL, slowReader, &r), 0);
+
+    UA_DateTime t0 = UA_DateTime_nowMonotonic();
+    UA_StatusCode res = cm->sendWithConnection(cm, stallServerId, NULL, &buf);
+    UA_DateTime took = UA_DateTime_nowMonotonic() - t0;
+    pthread_join(reader, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(r.got, SLOW_TOTAL);
+    ck_assert_int_ge(took, 1000 * UA_DATETIME_MSEC);
+    stallTeardown(peer);
+} END_TEST
 #endif
 
 int main(void) {
@@ -422,6 +582,8 @@ int main(void) {
     TCase *tc = tcase_create("test cases");
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
     tcase_add_test(tc, listenTCPReuseRejectsDuplicateAndAllowsRestart);
+    tcase_add_test(tc, sendTimeoutToPeerThatDoesNotRead);
+    tcase_add_test(tc, sendTimeoutKeepsSlowPeer);
 #endif
     tcase_add_test(tc, listenTCP);
     tcase_add_test(tc, listenTCPAddressArrayUsesPerElementLength);

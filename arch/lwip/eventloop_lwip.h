@@ -129,9 +129,19 @@ lwip_gethostname(char *name, size_t len) {
 #define UA_AGAIN EAGAIN /* the same as wouldblock on nearly every system */
 #define UA_INPROGRESS EINPROGRESS
 #define UA_WOULDBLOCK EWOULDBLOCK
+#define UA_CONNABORTED ECONNABORTED
+#define UA_MFILE EMFILE
+#define UA_NFILE ENFILE
+#define UA_NOBUFS ENOBUFS
 #define UA_POLLIN POLLIN
 #define UA_POLLOUT POLLOUT
 #define UA_SHUT_RDWR SHUT_RDWR
+
+/* lwIP reports ECONNABORTED and ENFILE when it runs out of netconns or
+ * sockets: the listen socket must survive that */
+#define UA_IS_TEMPORARY_ACCEPT_ERROR(err) \
+    ((err) == UA_INTERRUPTED || (err) == UA_CONNABORTED || (err) == UA_MFILE || \
+     (err) == UA_NFILE || (err) == UA_NOBUFS)
 
 #define UA_getnameinfo(sa, salen, host, hostlen, serv, servlen, flags) \
     lwip_getnameinfo(sa, salen, host, hostlen, serv, servlen, flags)
@@ -240,6 +250,9 @@ typedef struct {
     /* Statically allocated buffers */
     UA_ByteString rxBuffer;
     UA_ByteString txBuffer;
+
+    /* Upper bound for one blocked send in ms (TCP only, 0 = unbounded) */
+    UA_UInt32 sendTimeout;
 
     /* Sorted tree of the FDs */
     size_t fdsSize;

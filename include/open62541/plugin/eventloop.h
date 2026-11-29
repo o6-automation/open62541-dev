@@ -615,6 +615,14 @@ UA_EventLoop_new_GLib(const UA_Logger *logger, void *glibMainContext);
  *    sending while received data is still being processed is safe. If
  *    undefined, the send buffer defaults to the recv-bufsize.
  *
+ * 0:send-timeout [uint32]
+ *    Upper bound in milliseconds for a send that makes no progress because
+ *    the socket takes no data (the peer does not read, the network stack is
+ *    out of memory). Sending blocks the EventLoop; when nothing could be sent
+ *    for that long, the connection is closed and the send returns
+ *    BadConnectionClosed. A slow peer that keeps reading is not affected. 0
+ *    waits without bound. (default: 10000)
+ *
  * **Open Connection Parameters:**
  *
  * 0:address [string | array of string]

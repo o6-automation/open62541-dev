@@ -250,6 +250,9 @@ typedef struct {
     UA_ByteString rxBuffer;
     UA_ByteString txBuffer;
 
+    /* Upper bound for one blocked send in ms (TCP only, 0 = unbounded) */
+    UA_UInt32 sendTimeout;
+
     /* Sorted tree of the FDs */
     size_t fdsSize;
     UA_FDTree fds;

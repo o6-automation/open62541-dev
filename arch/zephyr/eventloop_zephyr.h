@@ -43,9 +43,19 @@
 #define UA_AGAIN EAGAIN /* the same as wouldblock on nearly every system */
 #define UA_INPROGRESS EINPROGRESS
 #define UA_WOULDBLOCK EWOULDBLOCK
+#define UA_CONNABORTED ECONNABORTED
+#define UA_MFILE EMFILE
+#define UA_NFILE ENFILE
+#define UA_NOBUFS ENOBUFS
 #define UA_POLLIN ZSOCK_POLLIN
 #define UA_POLLOUT ZSOCK_POLLOUT
 #define UA_SHUT_RDWR ZSOCK_SHUT_RDWR
+
+/* A peer that closed before the accept gives ECONNABORTED: the listen socket
+ * must survive that */
+#define UA_IS_TEMPORARY_ACCEPT_ERROR(err) \
+    ((err) == UA_INTERRUPTED || (err) == UA_CONNABORTED || (err) == UA_MFILE || \
+     (err) == UA_NFILE || (err) == UA_NOBUFS)
 
 #define UA_socket zsock_socket
 #define UA_accept zsock_accept
@@ -155,6 +165,9 @@ typedef struct {
     /* Statically allocated buffers */
     UA_ByteString rxBuffer;
     UA_ByteString txBuffer;
+
+    /* Upper bound for one blocked send in ms (TCP only, 0 = unbounded) */
+    UA_UInt32 sendTimeout;
 
     /* Sorted tree of the FDs */
     size_t fdsSize;

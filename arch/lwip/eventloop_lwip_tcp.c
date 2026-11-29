@@ -13,11 +13,14 @@
 #if defined(UA_ARCHITECTURE_LWIP)
 
 /* Configuration parameters */
-#define TCP_MANAGERPARAMS 2
+#define TCP_MANAGERPARAMS 3
+#define TCP_MANAGERPARAMINDEX_SENDTIMEOUT 2
+#define TCP_DEFAULT_SENDTIMEOUT 10000 /* ms */
 
 static UA_KeyValueRestriction tcpManagerParams[TCP_MANAGERPARAMS] = {
     {{0, UA_STRING_STATIC("recv-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
-    {{0, UA_STRING_STATIC("send-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
+    {{0, UA_STRING_STATIC("send-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
+    {{0, UA_STRING_STATIC("send-timeout")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
 };
 
 #define TCP_PARAMETERSSIZE 7
@@ -250,7 +253,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
     UA_FD newsockfd = lwip_accept(conn->rfd.fd, (struct sockaddr*)&remote, &remote_size);
     if(newsockfd == UA_INVALID_FD) {
         /* Temporary error -- retry */
-        if(UA_ERRNO == UA_INTERRUPTED)
+        if(UA_IS_TEMPORARY_ACCEPT_ERROR(UA_ERRNO))
             return;
 
         /* Close the listen socket */
@@ -282,7 +285,10 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
 
     /* Configure the new socket */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    /* res |= UA_EventLoopLWIP_setNonBlocking(newsockfd); Inherited from the listen-socket */
+    /* Non-blocking like the listen socket. lwIP does not pass O_NONBLOCK on to
+     * an accepted socket; a blocking send waits without bound when the peer
+     * does not read or lwIP runs out of memory, and stalls the EventLoop. */
+    res |= UA_EventLoopLWIP_setNonBlocking(newsockfd);
     res |= UA_EventLoopLWIP_setNoSigPipe(newsockfd); /* Suppress interrupts from the socket */
     res |= TCP_setNoNagle(newsockfd);     /* Disable Nagle's algorithm */
     if(res != UA_STATUSCODE_GOOD) {
@@ -677,6 +683,13 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     tmp_poll_fd.fd = (UA_FD)connectionId;
     tmp_poll_fd.events = UA_POLLOUT;
 
+    /* The send blocks the EventLoop until the buffer is out. It gives up when
+     * the socket takes nothing for sendTimeout ms (the peer stopped reading),
+     * not when a slow peer takes long. The real monotonic clock, as the
+     * EventLoop's may be simulated and would not advance while we wait. */
+    UA_UInt32 sendTimeout = ((UA_LWIPConnectionManager*)cm)->sendTimeout;
+    UA_DateTime deadline = 0;
+
     /* Send the full buffer. This may require several calls to send */
     size_t nWritten = 0;
     do {
@@ -695,9 +708,14 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                     goto shutdown;
 
                 /* Poll for the socket resources to become available and retry
-                 * (blocking) */
+                 * until the deadline */
+                if(sendTimeout > 0 && deadline == 0)
+                    deadline = UA_DateTime_nowMonotonic() +
+                        (UA_DateTime)sendTimeout * UA_DATETIME_MSEC;
                 int poll_ret;
                 do {
+                    if(deadline != 0 && UA_DateTime_nowMonotonic() >= deadline)
+                        goto timeout;
                     poll_ret = UA_poll(&tmp_poll_fd, 1, 100);
                     if(poll_ret < 0 && UA_ERRNO != UA_INTERRUPTED)
                         goto shutdown;
@@ -705,6 +723,7 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
             }
         } while(n < 0);
         nWritten += (size_t)n;
+        deadline = 0; /* Progress: the bound starts again */
     } while(nWritten < buf->length);
 
     /* Free the buffer */
@@ -716,6 +735,15 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
        UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
                     "TCP %u\t| Send failed with error %s",
                     (unsigned)connectionId, errno_str));
+    TCP_shutdownConnection(cm, connectionId);
+    UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
+    return UA_STATUSCODE_BADCONNECTIONCLOSED;
+
+ timeout:
+    UA_LOG_ERROR(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
+                 "TCP %u\t| Send made no progress for %u ms, %lu of %lu bytes sent",
+                 (unsigned)connectionId, (unsigned)sendTimeout,
+                 (unsigned long)nWritten, (unsigned long)buf->length);
     TCP_shutdownConnection(cm, connectionId);
     UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_BADCONNECTIONCLOSED;
@@ -1058,6 +1086,13 @@ TCP_eventSourceStart(UA_EventSource *es) {
     res = UA_EventLoopLWIP_allocateStaticBuffers(pcm);
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
+
+    /* Upper bound for a blocked send */
+    const UA_UInt32 *sendTimeout = (const UA_UInt32*)
+        UA_KeyValueMap_getScalar(&cm->eventSource.params,
+                                 tcpManagerParams[TCP_MANAGERPARAMINDEX_SENDTIMEOUT].name,
+                                 &UA_TYPES[UA_TYPES_UINT32]);
+    pcm->sendTimeout = (sendTimeout) ? *sendTimeout : TCP_DEFAULT_SENDTIMEOUT;
 
     /* Set the EventSource to the started state */
     cm->eventSource.state = UA_EVENTSOURCESTATE_STARTED;
