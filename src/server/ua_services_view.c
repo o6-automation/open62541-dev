@@ -882,7 +882,12 @@ static void
 browseNodestore(struct BrowseContext *bc) {
     ContinuationPoint *cp = bc->cp;
     RefResult *rr = &bc->rr;
-    UA_UInt32 slots = cp->maxReferences - (UA_UInt32)rr->size;
+    /* maxReferences 0 is unlimited (browseAll, UA_Server_browse). It must not
+     * end up as zero slots, which defers the nodestore phase to a BrowseNext
+     * that these callers never send. */
+    UA_UInt32 slots = (cp->maxReferences == 0) ?
+        UA_UINT32_MAX - (UA_UInt32)rr->size :
+        cp->maxReferences - (UA_UInt32)rr->size;
     if(slots == 0)
         return; /* Start the nodestore phase on the next page. */
 

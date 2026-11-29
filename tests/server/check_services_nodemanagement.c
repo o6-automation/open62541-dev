@@ -2448,6 +2448,37 @@ START_TEST(ShadowBrowse_NativeThenShadow) {
     UA_BrowseResult_clear(&page);
 } END_TEST
 
+/* browseAll (AddNodes, constructors) browses with maxReferences 0, unlimited.
+ * For a node without references of its own the hook phase was deferred to a
+ * BrowseNext that never comes, so every call left a continuation point and
+ * AddNodes failed with BadNoContinuationPoints once they ran out. The public
+ * UA_Server_browse with 0 is capped by the page context and checked as well. */
+START_TEST(ShadowBrowse_UnlimitedWithoutOwnReferences) {
+    setupShadowReferences();
+    UA_BrowseDescription bd = shadowQuery(hooksTarget);
+    for(size_t i = 0; i < 40; i++) {
+        UA_BrowseResult page = UA_Server_browse(server, 0, &bd);
+        ck_assert_uint_eq(page.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(page.referencesSize, 2);
+        checkShadowTarget(&page, 0, UA_NS0ID_VIEWSFOLDER);
+        checkShadowTarget(&page, 1, UA_NS0ID_DATATYPESFOLDER);
+        ck_assert_uint_eq(page.continuationPoint.length, 0);
+        UA_BrowseResult_clear(&page);
+    }
+    ck_assert_uint_eq(shadowBrowseCalls, 40);
+
+    /* AddNodes browses the type's children with browseAll */
+    for(UA_UInt32 i = 0; i < 40; i++) {
+        UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+        UA_StatusCode res =
+            UA_Server_addObjectNode(server, UA_NODEID_NUMERIC(1, 90000 + i),
+                                    UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                                    UA_QUALIFIEDNAME(1, "unlimited"),
+                                    UA_NS0ID(BASEOBJECTTYPE), attr, NULL, NULL);
+        ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    }
+} END_TEST
+
 START_TEST(ShadowBrowse_InterleavedContinuations) {
     setupShadowReferences();
     UA_BrowseDescription a = shadowQuery(hooksSource);
@@ -3097,6 +3128,7 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InvalidateBackendToken);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_UnlimitedWithoutOwnReferences);
     suite_add_tcase(s, tc_referencehooks);
 
     TCase *tc_ext = tcase_create("extendedCoverage");
