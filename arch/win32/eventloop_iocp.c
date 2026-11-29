@@ -870,6 +870,8 @@ UA_IOCP_insertSocket(UA_ConnectionManagerIOCP *manager,
     registeredSocket->source.owner = registeredSocket;
     registeredSocket->manager = manager;
     registeredSocket->socket = socket;
+    registeredSocket->connectionId = (state == UA_IOCP_SOCKET_UDP_READY) ?
+        socket : (SOCKET)(uintptr_t)registeredSocket;
     registeredSocket->state = state;
     registeredSocket->callback = callback;
     registeredSocket->application = application;

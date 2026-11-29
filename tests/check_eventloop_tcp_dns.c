@@ -1,0 +1,202 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+#include <open62541/plugin/eventloop.h>
+#include <open62541/plugin/log_stdout.h>
+#include "testing_clock.h"
+#include <check.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef UA_ARCHITECTURE_WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define newLoop UA_EventLoop_new_WIN32
+#define newTCP UA_ConnectionManager_new_WIN32_TCP
+#define closeSocket closesocket
+typedef SOCKET TestSocket;
+#define INVALID_TEST_SOCKET INVALID_SOCKET
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#define newLoop UA_EventLoop_new_POSIX
+#define newTCP UA_ConnectionManager_new_POSIX_TCP
+#define closeSocket close
+typedef int TestSocket;
+#define INVALID_TEST_SOCKET -1
+#endif
+
+typedef struct {
+    uintptr_t id;
+    unsigned opening, established, closing, received;
+    UA_Boolean cancel;
+} Connection;
+
+static void
+callback(UA_ConnectionManager *cm, uintptr_t id, void *application, void **context,
+         UA_ConnectionState state, const UA_KeyValueMap *params, UA_ByteString msg) {
+    (void)context; (void)params; (void)msg;
+    Connection *c = (Connection*)application;
+    if(c->id)
+        ck_assert(c->id == id);
+    c->id = id;
+    if(state == UA_CONNECTIONSTATE_OPENING) {
+        c->opening++;
+        if(c->cancel)
+            ck_assert_uint_eq(cm->closeConnection(cm, id), UA_STATUSCODE_GOOD);
+    } else if(state == UA_CONNECTIONSTATE_ESTABLISHED) {
+        if(msg.length) c->received += (unsigned)msg.length;
+        else c->established++;
+    } else if(state == UA_CONNECTIONSTATE_CLOSING) {
+        c->closing++;
+    }
+}
+
+static void
+pump(UA_EventLoop *el, unsigned iterations) {
+    for(unsigned i = 0; i < iterations; ++i) {
+        el->run(el, 1);
+        UA_fakeSleep(10);
+    }
+}
+
+/* Test both resolver orders without assuming localhost prefers either family.
+ * Modes: IPv4, IPv6, refusal, immediate cancellation, pending cancellation,
+ * shutdown while pending, stalled first candidate, literal IPv4, literal IPv6, cancellation after fallback. */
+START_TEST(dnsFallback) {
+    UA_EventLoop *el = newLoop(UA_Log_Stdout);
+    ck_assert_ptr_nonnull(el);
+    el->dateTime_nowMonotonic = UA_DateTime_now_fake;
+    UA_ConnectionManager *cm = newTCP(UA_STRING("tcp"));
+    ck_assert_ptr_nonnull(cm);
+    ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    TestSocket v4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TestSocket v6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    ck_assert(v4 != INVALID_TEST_SOCKET);
+    ck_assert(v6 != INVALID_TEST_SOCKET);
+    int onlyV6 = 1;
+    ck_assert_int_eq(setsockopt(v6, IPPROTO_IPV6, IPV6_V6ONLY,
+                               (const char*)&onlyV6, sizeof(onlyV6)), 0);
+    struct sockaddr_in a4;
+    memset(&a4, 0, sizeof(a4));
+    a4.sin_family = AF_INET;
+    a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ck_assert_int_eq(bind(v4, (struct sockaddr*)&a4, sizeof(a4)), 0);
+
+#if defined(_WIN32)
+    int size = sizeof(a4);
+
+#else
+    socklen_t size = sizeof(a4);
+
+#endif
+    ck_assert_int_eq(getsockname(v4, (struct sockaddr*)&a4, &size), 0);
+    struct sockaddr_in6 a6;
+    memset(&a6, 0, sizeof(a6));
+    a6.sin6_family = AF_INET6;
+    a6.sin6_addr = in6addr_loopback;
+    a6.sin6_port = a4.sin_port;
+    ck_assert_int_eq(bind(v6, (struct sockaddr*)&a6, sizeof(a6)), 0);
+    int family = (_i == 1 || _i == 8) ? AF_INET6 : AF_INET;
+    if(_i == 6) {
+        struct addrinfo hints, *addresses = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        ck_assert_int_eq(getaddrinfo("localhost", "1", &hints, &addresses), 0);
+        ck_assert_ptr_nonnull(addresses);
+        family = addresses->ai_family == AF_INET ? AF_INET6 : AF_INET;
+        freeaddrinfo(addresses);
+    }
+    UA_Boolean success = (_i < 2 || (_i >= 6 && _i <= 8));
+    if(success)
+        ck_assert_int_eq(listen(family == AF_INET ? v4 : v6, 8), 0);
+    if(_i < 4 || (_i > 6 && _i != 9)) {
+        if(!success || family != AF_INET) {
+            closeSocket(v4);
+            v4 = INVALID_TEST_SOCKET;
+        }
+        if(!success || family != AF_INET6) {
+            closeSocket(v6);
+            v6 = INVALID_TEST_SOCKET;
+        }
+    }
+
+    UA_UInt16 port = ntohs(a4.sin_port);
+    UA_String hostname = UA_STRING(_i == 7 ? "127.0.0.1" : _i == 8 ? "::1" : "localhost");
+    UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "address"), &hostname, &UA_TYPES[UA_TYPES_STRING]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"), &port, &UA_TYPES[UA_TYPES_UINT16]);
+    Connection c = {0, 0, 0, 0, 0, false};
+    c.cancel = (_i == 3);
+    ck_assert_uint_eq(cm->openConnection(cm, &params, &c, NULL, callback), UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&params);
+    if(_i == 4 || _i == 5 || _i == 9) {
+        pump(el, _i == 9 ? 210 : 2);
+        if(_i == 5)
+            el->stop(el);
+        else if(!c.closing)
+            ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
+    }
+    for(unsigned i = 0; i < 1000 && !c.established && !c.closing; ++i)
+        pump(el, 1);
+    ck_assert_uint_eq(c.opening, 1);
+    ck_assert_uint_eq(c.established, success ? 1 : 0);
+    if(success) {
+        ck_assert_uint_eq(c.closing, 0);
+        /* Send through the ID originally returned by OPENING, after fallback. */
+        TestSocket accepted = accept(family == AF_INET ? v4 : v6, NULL, NULL);
+        ck_assert(accepted != INVALID_TEST_SOCKET);
+        UA_ByteString message = UA_BYTESTRING_NULL;
+        ck_assert_uint_eq(cm->allocNetworkBuffer(cm, c.id, &message, 4), UA_STATUSCODE_GOOD);
+        memcpy(message.data, "test", 4);
+        ck_assert_uint_eq(cm->sendWithConnection(cm, c.id, &UA_KEYVALUEMAP_NULL, &message), UA_STATUSCODE_GOOD);
+        pump(el, 5);
+#ifdef UA_ARCHITECTURE_WIN32
+        DWORD timeout = 1000;
+#else
+        struct timeval timeout = {1, 0};
+#endif
+        ck_assert_int_eq(setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO,
+                                   (const char*)&timeout, sizeof(timeout)), 0);
+        char received[4];
+        ck_assert_int_eq(recv(accepted, received, 4, MSG_WAITALL), 4);
+        ck_assert_int_eq(memcmp(received, "test", 4), 0);
+        ck_assert_int_eq(send(accepted, "echo", 4, 0), 4);
+        for(unsigned i = 0; i < 100 && c.received != 4; ++i)
+            pump(el, 1);
+        ck_assert_uint_eq(c.received, 4);
+        pump(el, 210); /* Cancelled candidate timer must not close the winner. */
+        ck_assert_uint_eq(c.closing, 0);
+        ck_assert_uint_eq(cm->closeConnection(cm, c.id), UA_STATUSCODE_GOOD);
+        closeSocket(accepted);
+    }
+    el->stop(el);
+    for(unsigned i = 0; i < 1000 && el->state != UA_EVENTLOOPSTATE_STOPPED; ++i)
+        pump(el, 1);
+    ck_assert_uint_eq(c.closing, 1);
+    ck_assert_uint_eq(el->state, UA_EVENTLOOPSTATE_STOPPED);
+    ck_assert_uint_eq(el->free(el), UA_STATUSCODE_GOOD);
+    if(v4 != INVALID_TEST_SOCKET)
+        closeSocket(v4);
+    if(v6 != INVALID_TEST_SOCKET)
+        closeSocket(v6);
+} END_TEST
+
+int main(void) {
+    Suite *suite = suite_create("TCP DNS fallback");
+    TCase *tc = tcase_create("dual stack");
+    tcase_set_timeout(tc, 20);
+    tcase_add_loop_test(tc, dnsFallback, 0, 10);
+    suite_add_tcase(suite, tc);
+    SRunner *runner = srunner_create(suite);
+    srunner_run_all(runner, CK_NORMAL);
+    int failed = srunner_ntests_failed(runner);
+    srunner_free(runner);
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}

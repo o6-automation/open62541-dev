@@ -87,6 +87,9 @@ typedef struct UA_TCPConnectionIOCP {
     UA_IOCPTCPInputOperation input;
     UA_IOCPTCPSendOperation activeSend;
     LPFN_CONNECTEX connectEx;
+    struct addrinfo *addresses;
+    struct addrinfo *nextAddress;
+    UA_UInt64 connectTimer;
     UA_IOCPSendBuffer *sendHead;
     UA_IOCPSendBuffer *sendTail;
     size_t queuedSendBytes;
@@ -108,6 +111,9 @@ typedef struct {
     UA_UInt64 sendStallTimerId;
 } UA_TCPConnectionManagerIOCP;
 
+static UA_StatusCode connectNextAddress(UA_TCPConnectionIOCP *connection);
+static void armConnectTimer(UA_TCPConnectionIOCP *connection);
+static void clearConnectTimer(UA_TCPConnectionIOCP *connection);
 static void TCP_beginClose(UA_RegisteredSocketIOCP *rs, UA_StatusCode reason);
 static UA_StatusCode TCP_submitReceive(UA_TCPConnectionIOCP *connection);
 static UA_StatusCode TCP_submitSend(UA_TCPConnectionIOCP *connection);
@@ -173,7 +179,7 @@ notifyClosing(UA_RegisteredSocketIOCP *rs) {
     if(!rs->callbackOpened || rs->closingCallbackSent || !rs->callback)
         return;
     rs->closingCallbackSent = true;
-    rs->callback(&rs->manager->cm, (uintptr_t)rs->socket,
+    rs->callback(&rs->manager->cm, (uintptr_t)rs->connectionId,
                  rs->application, &rs->context,
                  UA_CONNECTIONSTATE_CLOSING,
                  &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -287,6 +293,8 @@ connectionDelayedClose(void *application, void *context) {
         closesocket(rs->socket);
         rs->socket = INVALID_SOCKET;
     }
+    if(connection->addresses)
+        freeaddrinfo(connection->addresses);
     UA_free(connection);
     TCP_rearmListeners(manager);
     checkStopped(manager);
@@ -322,6 +330,8 @@ TCP_beginClose(UA_RegisteredSocketIOCP *rs, UA_StatusCode reason) {
         (UA_TCPConnectionManagerIOCP*)rs->manager;
     UA_IOCPSocketState oldState = rs->state;
     rs->state = UA_IOCP_SOCKET_CLOSING;
+    if(oldState == UA_IOCP_SOCKET_TCP_CONNECTING)
+        clearConnectTimer((UA_TCPConnectionIOCP*)rs);
     (void)reason;
     if(oldState == UA_IOCP_SOCKET_TCP_CONNECTING ||
        oldState == UA_IOCP_SOCKET_TCP_ESTABLISHED) {
@@ -360,7 +370,7 @@ reportRemoteAddress(UA_TCPConnectionIOCP *connection,
     UA_Variant_setScalar(&pair.value, &remote, &UA_TYPES[UA_TYPES_STRING]);
     UA_KeyValueMap params = {1, &pair};
     rs->callbackOpened = true;
-    rs->callback(&rs->manager->cm, (uintptr_t)rs->socket,
+    rs->callback(&rs->manager->cm, (uintptr_t)rs->connectionId,
                  rs->application, &rs->context, state,
                  &params, UA_BYTESTRING_NULL);
 }
@@ -393,7 +403,7 @@ receiveCompletion(UA_IOCPOperation *operation, DWORD bytes, DWORD error) {
     }
     UA_ByteString message = {bytes, connection->input.receive.buffer.data};
     operation->owner->callback(&operation->owner->manager->cm,
-                               (uintptr_t)operation->owner->socket,
+                               (uintptr_t)operation->owner->connectionId,
                                operation->owner->application,
                                &operation->owner->context,
                                UA_CONNECTIONSTATE_ESTABLISHED,
@@ -534,13 +544,17 @@ connectCompletion(UA_IOCPOperation *operation, DWORD bytes, DWORD error) {
         UA_IOCP_maybeQueueClose(rs);
         return;
     }
+    clearConnectTimer(connection);
     if(error != 0 ||
        setsockopt(rs->socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
                   NULL, 0) != 0) {
-        TCP_beginClose(rs, UA_IOCP_statusFromSocketError(
-            error ? error : (DWORD)WSAGetLastError()));
+        UA_StatusCode result = connectNextAddress(connection);
+        if(result != UA_STATUSCODE_GOOD)
+            TCP_beginClose(rs, result);
         return;
     }
+    freeaddrinfo(connection->addresses);
+    connection->addresses = connection->nextAddress = NULL;
     rs->state = UA_IOCP_SOCKET_TCP_ESTABLISHED;
     UA_StatusCode result = initializeReceive(connection);
     if(result == UA_STATUSCODE_GOOD)
@@ -591,6 +605,70 @@ submitConnect(UA_TCPConnectionIOCP *connection,
         }
     }
     return UA_STATUSCODE_GOOD;
+}
+
+static void
+clearConnectTimer(UA_TCPConnectionIOCP *connection) {
+    if(connection->connectTimer) {
+        UA_EventLoop *el = &connection->registeredSocket.manager->eventLoop->eventLoop;
+        el->removeTimer(el, connection->connectTimer);
+        connection->connectTimer = 0;
+    }
+}
+
+static void
+connectTimeout(void *application, void *context) {
+    (void)context;
+    UA_TCPConnectionIOCP *connection = (UA_TCPConnectionIOCP*)application;
+    UA_RegisteredSocketIOCP *rs = &connection->registeredSocket;
+    UA_EventLoopWIN32 *el = rs->manager->eventLoop;
+    UA_LOCK(&el->elMutex);
+    connection->connectTimer = 0;
+    // Cancellation completes asynchronously. Retain the socket and operation
+    // until connectCompletion consumes the final completion packet.
+    if(rs->state == UA_IOCP_SOCKET_TCP_CONNECTING)
+        UA_IOCP_cancelSocket(rs);
+    UA_UNLOCK(&el->elMutex);
+}
+
+static void
+armConnectTimer(UA_TCPConnectionIOCP *connection) {
+    if(connection->nextAddress) {
+        UA_EventLoop *el = &connection->registeredSocket.manager->eventLoop->eventLoop;
+        if(el->addTimer(el, connectTimeout, connection, NULL, 2000, NULL,
+                       UA_TIMERPOLICY_ONCE, &connection->connectTimer) != UA_STATUSCODE_GOOD)
+            TCP_beginClose(&connection->registeredSocket, UA_STATUSCODE_BADOUTOFMEMORY);
+    }
+}
+
+static UA_StatusCode
+connectNextAddress(UA_TCPConnectionIOCP *connection) {
+    UA_RegisteredSocketIOCP *rs = &connection->registeredSocket;
+    UA_assert(rs->outstandingOperations == 0);
+    while(connection->nextAddress) {
+        struct addrinfo *ai = connection->nextAddress;
+        connection->nextAddress = ai->ai_next;
+        SOCKET socket = createOverlappedSocket(ai->ai_family, SOCK_STREAM, IPPROTO_TCP);
+        if(socket == INVALID_SOCKET)
+            continue;
+        GUID connectGuid = WSAID_CONNECTEX;
+        if(setNoNagle(socket) != UA_STATUSCODE_GOOD ||
+           loadExtension(socket, connectGuid, (void**)&connection->connectEx) != UA_STATUSCODE_GOOD) {
+            closesocket(socket);
+            continue;
+        }
+        // No outstanding completion still refers to the retired socket.
+        closesocket(rs->socket);
+        rs->socket = socket;
+        if(UA_IOCP_associateSocket(rs->manager->eventLoop, rs) != UA_STATUSCODE_GOOD)
+            continue;
+        UA_StatusCode result = submitConnect(connection, ai->ai_addr, (int)ai->ai_addrlen);
+        if(result == UA_STATUSCODE_GOOD) {
+            armConnectTimer(connection);
+            return result;
+        }
+    }
+    return UA_STATUSCODE_BADCONNECTIONREJECTED;
 }
 
 static UA_StatusCode
@@ -842,7 +920,7 @@ registerListener(UA_TCPConnectionManagerIOCP *manager,
                          &UA_TYPES[UA_TYPES_UINT16]);
     UA_KeyValueMap callbackParams = {2, pairs};
     listener->registeredSocket.callbackOpened = true;
-    callback(&manager->base.cm, (uintptr_t)socket, application,
+    callback(&manager->base.cm, (uintptr_t)listener->registeredSocket.connectionId, application,
              &listener->registeredSocket.context,
              UA_CONNECTIONSTATE_ESTABLISHED,
              &callbackParams, UA_BYTESTRING_NULL);
@@ -989,8 +1067,11 @@ openActive(UA_TCPConnectionManagerIOCP *manager,
         connection->registeredSocket.delayedClose.application = connection;
         manager->base.connectionCount++;
 
+        connection->addresses = resolved;
+        connection->nextAddress = ai->ai_next;
+        resolved = NULL; // Ownership transfers to the logical connection.
         connection->registeredSocket.callbackOpened = true;
-        callback(&manager->base.cm, (uintptr_t)socket, application,
+        callback(&manager->base.cm, (uintptr_t)connection->registeredSocket.connectionId, application,
                  &connection->registeredSocket.context,
                  UA_CONNECTIONSTATE_OPENING,
                  &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -1001,10 +1082,16 @@ openActive(UA_TCPConnectionManagerIOCP *manager,
         result = submitConnect(connection,
                                ai->ai_addr, (int)ai->ai_addrlen);
         if(result != UA_STATUSCODE_GOOD)
+            result = connectNextAddress(connection);
+        else
+            armConnectTimer(connection);
+        if(result != UA_STATUSCODE_GOOD)
             TCP_beginClose(&connection->registeredSocket, result);
+        result = UA_STATUSCODE_GOOD; // OPENING was reported; completion is asynchronous.
         break;
     }
-    freeaddrinfo(resolved);
+    if(resolved)
+        freeaddrinfo(resolved);
     return result;
 }
 

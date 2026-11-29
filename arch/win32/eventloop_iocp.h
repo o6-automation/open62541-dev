@@ -98,6 +98,7 @@ struct UA_RegisteredSocketIOCP {
 
     UA_ConnectionManagerIOCP *manager;
     SOCKET socket;
+    SOCKET connectionId; /* Stable across TCP candidate sockets. */
     UA_IOCPSocketState state;
 
     UA_ConnectionManager_connectionCallback callback;
@@ -117,7 +118,7 @@ typedef ZIP_HEAD(UA_IOCPSocketTree, UA_RegisteredSocketIOCP)
     UA_IOCPSocketTree;
 
 ZIP_FUNCTIONS(UA_IOCPSocketTree, UA_RegisteredSocketIOCP, treeEntry,
-              SOCKET, socket, UA_IOCP_compareSocket)
+              SOCKET, connectionId, UA_IOCP_compareSocket)
 
 typedef struct UA_IOCPSendBuffer {
     struct UA_IOCPSendBuffer *next;

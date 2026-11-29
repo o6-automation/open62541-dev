@@ -39,13 +39,57 @@ static UA_KeyValueRestriction TCPConfigParameters[TCP_PARAMETERSSIZE] = {
     {{0, UA_STRING_STATIC("init-interface")}, &UA_TYPES[UA_TYPES_BOOLEAN], false, true, false}
 };
 
-typedef struct {
+#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
+#define TCP_HAS_DNS 1
+#else
+#define TCP_HAS_DNS 0
+#endif
+
+typedef struct TCP_FD {
     UA_RegisteredFD rfd;
+    ZIP_ENTRY(TCP_FD) idEntry;
+    uintptr_t id;
+    UA_UInt64 connectTimer;
+#if TCP_HAS_DNS
+    struct addrinfo *addresses;
+    struct addrinfo *nextAddress;
+#endif
 
     UA_ConnectionManager_connectionCallback applicationCB;
     void *application;
     void *context;
 } TCP_FD;
+
+typedef ZIP_HEAD(TCP_IDTree, TCP_FD) TCP_IDTree;
+static enum ZIP_CMP
+TCP_compareId(const uintptr_t *a, const uintptr_t *b) {
+    return (*a == *b) ? ZIP_CMP_EQ : ((*a < *b) ? ZIP_CMP_LESS : ZIP_CMP_MORE);
+}
+ZIP_FUNCTIONS(TCP_IDTree, TCP_FD, idEntry, uintptr_t, id, TCP_compareId)
+
+typedef struct {
+    UA_LWIPConnectionManager base;
+    TCP_IDTree connections;
+} TCP_Manager;
+
+static void
+TCP_insertId(UA_LWIPConnectionManager *pcm, TCP_FD *conn) {
+    conn->id = (uintptr_t)conn;
+    ZIP_INSERT(TCP_IDTree, &((TCP_Manager*)pcm)->connections, conn);
+}
+
+static void
+TCP_removeId(UA_LWIPConnectionManager *pcm, TCP_FD *conn) {
+    ZIP_REMOVE(TCP_IDTree, &((TCP_Manager*)pcm)->connections, conn);
+}
+
+static TCP_FD *
+TCP_findId(UA_LWIPConnectionManager *pcm, uintptr_t id) {
+    return ZIP_FIND(TCP_IDTree, &((TCP_Manager*)pcm)->connections, &id);
+}
+
+static void TCP_clearCandidates(TCP_FD *conn);
+static UA_Boolean TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn);
 
 static void
 TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn);
@@ -58,6 +102,128 @@ TCP_setNoNagle(UA_FD sockfd) {
     if(res < 0)
         return UA_STATUSCODE_BADINTERNALERROR;
     return UA_STATUSCODE_GOOD;
+}
+
+/* Candidate ownership belongs to the logical connection, not a socket. */
+static void
+TCP_clearCandidates(TCP_FD *conn) {
+    UA_EventLoop *el = conn->rfd.es->eventLoop;
+    if(conn->connectTimer) {
+        el->removeTimer(el, conn->connectTimer);
+        conn->connectTimer = 0;
+    }
+#if TCP_HAS_DNS
+    if(conn->addresses)
+        UA_freeaddrinfo(conn->addresses);
+    conn->addresses = conn->nextAddress = NULL;
+#endif
+}
+
+#if TCP_HAS_DNS
+static UA_FD
+TCP_nextSocket(TCP_FD *conn, UA_Boolean validate) {
+    while(conn->nextAddress) {
+        struct addrinfo *ai = conn->nextAddress;
+        conn->nextAddress = ai->ai_next;
+        UA_FD fd = UA_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if(fd == UA_INVALID_FD)
+            continue;
+        UA_StatusCode res = UA_EventLoopLWIP_setNonBlocking(fd);
+        res |= UA_EventLoopLWIP_setNoSigPipe(fd);
+        res |= TCP_setNoNagle(fd);
+        if(res == UA_STATUSCODE_GOOD) {
+            if(validate)
+                return fd;
+            int error = UA_connect(fd, ai->ai_addr, (int)ai->ai_addrlen);
+            if(error == 0 || UA_ERRNO == UA_INPROGRESS || UA_ERRNO == UA_WOULDBLOCK)
+                return fd;
+        }
+        UA_close(fd);
+    }
+    return UA_INVALID_FD;
+}
+#endif
+
+static void TCP_armConnectTimer(TCP_FD *conn);
+
+/* Deferred so events already collected for the old socket cannot be mistaken
+ * for activity on its replacement. The application sees the same connection ID. */
+static void
+TCP_retry(void *application, void *context) {
+    UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)application;
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop;
+    TCP_FD *conn = (TCP_FD*)context;
+    UA_LOCK(&el->elMutex);
+    conn->rfd.dc.callback = NULL;
+#if TCP_HAS_DNS
+    UA_FD fd = TCP_nextSocket(conn, false);
+    if(fd != UA_INVALID_FD) {
+        UA_EventLoopLWIP_deregisterFD(el, &conn->rfd);
+        ZIP_REMOVE(UA_FDTree, &pcm->fds, &conn->rfd);
+        UA_close(conn->rfd.fd);
+        conn->rfd.fd = fd;
+        ZIP_INSERT(UA_FDTree, &pcm->fds, &conn->rfd);
+        if(UA_EventLoopLWIP_registerFD(el, &conn->rfd) == UA_STATUSCODE_GOOD) {
+            TCP_armConnectTimer(conn);
+            UA_UNLOCK(&el->elMutex);
+            return;
+        }
+    }
+#endif
+    TCP_shutdown(&pcm->cm, conn);
+    UA_UNLOCK(&el->elMutex);
+}
+
+static UA_Boolean
+TCP_scheduleRetry(UA_ConnectionManager *cm, TCP_FD *conn) {
+#if TCP_HAS_DNS
+    if(conn->nextAddress && !conn->rfd.dc.callback) {
+        UA_EventLoop *el = cm->eventSource.eventLoop;
+        if(conn->connectTimer) {
+            el->removeTimer(el, conn->connectTimer);
+            conn->connectTimer = 0;
+        }
+        conn->rfd.dc.callback = TCP_retry;
+        conn->rfd.dc.application = cm;
+        conn->rfd.dc.context = conn;
+        el->addDelayedCallback(el, &conn->rfd.dc);
+        return true;
+    }
+#else
+    (void)cm;
+    (void)conn;
+#endif
+    return false;
+}
+
+#if TCP_HAS_DNS
+static void
+TCP_connectTimeout(void *application, void *context) {
+    UA_ConnectionManager *cm = (UA_ConnectionManager*)application;
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
+    TCP_FD *conn = (TCP_FD*)context;
+    (void)el;
+    UA_LOCK(&el->elMutex);
+    conn->connectTimer = 0;
+    TCP_scheduleRetry(cm, conn);
+    UA_UNLOCK(&el->elMutex);
+}
+
+#endif
+
+static void
+TCP_armConnectTimer(TCP_FD *conn) {
+#if TCP_HAS_DNS
+    if(conn->nextAddress) {
+        UA_EventLoop *el = conn->rfd.es->eventLoop;
+        if(el->addTimer(el, TCP_connectTimeout, conn->rfd.es, conn,
+                       2000, NULL, UA_TIMERPOLICY_ONCE,
+                       &conn->connectTimer) != UA_STATUSCODE_GOOD)
+            TCP_shutdown((UA_ConnectionManager*)conn->rfd.es, conn);
+    }
+#else
+    (void)conn;
+#endif
 }
 
 /* Test if the ConnectionManager can be stopped */
@@ -96,12 +262,13 @@ TCP_delayedClose(void *application, void *context) {
 
     /* Deregister internally */
     ZIP_REMOVE(UA_FDTree, &pcm->fds, &conn->rfd);
+    TCP_removeId(pcm, conn);
     UA_assert(pcm->fdsSize > 0);
     pcm->fdsSize--;
 
     /* Signal closing to the application */
     UA_UNLOCK(&el->elMutex);
-    conn->applicationCB(cm, (uintptr_t)conn->rfd.fd,
+    conn->applicationCB(cm, conn->id,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_CLOSING,
                         &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -143,6 +310,8 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
     TCP_FD *conn = (TCP_FD*)rfd;
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
+    if(conn->rfd.dc.callback)
+        return;
 
     UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                  "TCP %u\t| Activity on the socket",
@@ -153,7 +322,8 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
         UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                     "TCP %u\t| The connection closes with error %i",
                     (unsigned)conn->rfd.fd, getSockError(conn));
-        TCP_shutdown(cm, conn);
+        if(!TCP_scheduleRetry(cm, conn))
+            TCP_shutdown(cm, conn);
         return;
     }
 
@@ -167,7 +337,8 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
             UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                         "TCP %u\t| The connection closes with error %i",
                         (unsigned)conn->rfd.fd, error);
-            TCP_shutdown(cm, conn);
+            if(!TCP_scheduleRetry(cm, conn))
+                TCP_shutdown(cm, conn);
             return;
         }
 
@@ -175,13 +346,15 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
                      "TCP %u\t| Opening a new connection",
                      (unsigned)conn->rfd.fd);
 
+        TCP_clearCandidates(conn);
+
         /* Now we are interested in read-events. */
         conn->rfd.listenEvents = UA_FDEVENT_IN;
         UA_EventLoopLWIP_modifyFD(el, &conn->rfd);
 
         /* A new socket has opened. Signal it to the application. */
         UA_UNLOCK(&el->elMutex);
-        conn->applicationCB(cm, (uintptr_t)conn->rfd.fd,
+        conn->applicationCB(cm, conn->id,
                             conn->application, &conn->context,
                             UA_CONNECTIONSTATE_ESTABLISHED,
                             &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
@@ -224,7 +397,7 @@ TCP_connectionSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd,
     /* Callback to the application layer */
     response.length = (size_t)ret; /* Set the length of the received buffer */
     UA_UNLOCK(&el->elMutex);
-    conn->applicationCB(cm, (uintptr_t)conn->rfd.fd,
+    conn->applicationCB(cm, conn->id,
                         conn->application, &conn->context,
                         UA_CONNECTIONSTATE_ESTABLISHED,
                         &UA_KEYVALUEMAP_NULL, response);
@@ -326,6 +499,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
 
     /* Register internally in the EventSource */
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
+    TCP_insertId(pcm, newConn);
     pcm->fdsSize++;
 
     /* Forward the remote hostname to the application */
@@ -340,7 +514,7 @@ TCP_listenSocketCallback(UA_EventSource *es, UA_RegisteredFD *rfd, short event) 
 
     /* The socket has opened. Signal it to the application. */
     UA_UNLOCK(&el->elMutex);
-    newConn->applicationCB(cm, (uintptr_t)newsockfd,
+    newConn->applicationCB(cm, newConn->id,
                            newConn->application, &newConn->context,
                            UA_CONNECTIONSTATE_ESTABLISHED,
                            &kvm, UA_BYTESTRING_NULL);
@@ -515,6 +689,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
 
     /* Register internally */
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
+    TCP_insertId(pcm, newConn);
     pcm->fdsSize++;
 
     /* Set up the callback parameters */
@@ -528,7 +703,7 @@ TCP_registerListenSocket(UA_LWIPConnectionManager *pcm, struct addrinfo *ai,
 
     /* Announce the listen-socket in the application */
     UA_UNLOCK(&el->elMutex);
-    connectionCallback(&pcm->cm, (uintptr_t)listenSocket,
+    connectionCallback(&pcm->cm, newConn->id,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_ESTABLISHED,
                        &paramMap, UA_BYTESTRING_NULL);
@@ -617,6 +792,12 @@ TCP_shutdown(UA_ConnectionManager *cm, TCP_FD *conn) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
     UA_LOCK_ASSERT(&el->elMutex);
 
+    TCP_clearCandidates(conn);
+    if(conn->rfd.dc.callback == TCP_retry) {
+        conn->rfd.dc.callback = TCP_delayedClose;
+        return;
+    }
+
     if(conn->rfd.dc.callback) {
         UA_LOG_DEBUG(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                      "TCP %u\t| Cannot shutdown - already triggered",
@@ -648,8 +829,7 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     UA_EventLoopLWIP *el = (UA_EventLoopLWIP *)cm->eventSource.eventLoop;
     UA_LOCK(&el->elMutex);
 
-    UA_FD fd = (UA_FD)connectionId;
-    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &fd);
+    TCP_FD *conn = TCP_findId(pcm, connectionId);
     if(!conn) {
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "TCP\t| Cannot close TCP connection %u - not found",
@@ -667,14 +847,23 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
 static UA_StatusCode
 TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                        const UA_KeyValueMap *params, UA_ByteString *buf) {
-    /* We may not have a lock. But we need not take it. As the connectionId is
-     * the fd, no need to do a lookup and access internal data structures. */
+    UA_LWIPConnectionManager *pcm = (UA_LWIPConnectionManager*)cm;
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)cm->eventSource.eventLoop;
+    (void)el;
+    UA_LOCK(&el->elMutex);
+    TCP_FD *conn = TCP_findId(pcm, connectionId);
+    UA_FD socket = conn ? conn->rfd.fd : UA_INVALID_FD;
+    UA_UNLOCK(&el->elMutex);
+    if(socket == UA_INVALID_FD) {
+        UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
+        return UA_STATUSCODE_BADCONNECTIONCLOSED;
+    }
 
     /* Prevent OS signals when sending to a closed socket */
     int flags = MSG_NOSIGNAL;
 
     struct pollfd tmp_poll_fd;
-    tmp_poll_fd.fd = (UA_FD)connectionId;
+    tmp_poll_fd.fd = socket;
     tmp_poll_fd.events = UA_POLLOUT;
 
     /* Send the full buffer. This may require several calls to send */
@@ -685,7 +874,7 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
             UA_LOG_DEBUG(cm->eventSource.eventLoop->logger, UA_LOGCATEGORY_NETWORK,
                          "TCP %u\t| Attempting to send", (unsigned)connectionId);
             size_t bytes_to_send = buf->length - nWritten;
-            n = UA_send((UA_FD)connectionId,
+            n = UA_send(socket,
                         (const char*)buf->data + nWritten,
                         bytes_to_send, flags);
             if(n < 0) {
@@ -840,100 +1029,56 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
         return UA_STATUSCODE_BADINTERNALERROR;
     }
 
-    /* Create a socket */
-    UA_FD newSock = UA_socket(info->ai_family, info->ai_socktype, info->ai_protocol);
-    if(newSock == UA_INVALID_FD) {
+    TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
+    if(!newConn) {
         UA_freeaddrinfo(info);
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Could not create socket to connect to %s (%s)",
-                           hostname, errno_str));
-        return UA_STATUSCODE_BADDISCONNECT;
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+    newConn->rfd.es = &pcm->cm.eventSource;
+    newConn->addresses = newConn->nextAddress = info;
+    UA_FD newSock = TCP_nextSocket(newConn, validate);
+    if(newSock == UA_INVALID_FD || validate) {
+        TCP_clearCandidates(newConn);
+        UA_free(newConn);
+        if(newSock != UA_INVALID_FD) {
+            UA_close(newSock);
+            return UA_STATUSCODE_GOOD;
+        }
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    }
+    UA_StatusCode res;
 #else
-    /* Create a socket */
     UA_FD newSock = UA_socket(AF_INET, SOCK_STREAM, 0);
-    if(newSock == UA_INVALID_FD) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Could not create socket to connect to %s (%s)",
-                           hostname, errno_str));
-        return UA_STATUSCODE_BADDISCONNECT;
-    }
-#endif
-
-    /* Set the socket options */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    res |= UA_EventLoopLWIP_setNonBlocking(newSock);
+    if(newSock == UA_INVALID_FD)
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    UA_StatusCode res = UA_EventLoopLWIP_setNonBlocking(newSock);
     res |= UA_EventLoopLWIP_setNoSigPipe(newSock);
     res |= TCP_setNoNagle(newSock);
-    if(res != UA_STATUSCODE_GOOD) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Could not set socket options: %s", errno_str));
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
-        UA_freeaddrinfo(info);
-#endif
+    if(res != UA_STATUSCODE_GOOD || validate) {
         UA_close(newSock);
         return res;
     }
-
-    /* Only validate, don't actually open the connection */
-    if(validate) {
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
-        UA_freeaddrinfo(info);
-#endif
-        UA_close(newSock);
-        return UA_STATUSCODE_GOOD;
-    }
-
-    /* Non-blocking connect */
-#if LWIP_DNS || defined(UA_ARCHITECTURE_POSIX)
-    error = UA_connect(newSock, info->ai_addr, info->ai_addrlen);
-    UA_freeaddrinfo(info);
-    if(error != 0 &&
-       UA_ERRNO != UA_INPROGRESS &&
-       UA_ERRNO != UA_WOULDBLOCK) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Connecting the socket to %s failed (%s)",
-                           hostname, errno_str));
-        UA_close(newSock);
-        return UA_STATUSCODE_BADDISCONNECT;
-    }
-#else
     struct sockaddr_in addr2 = {0};
     ip_addr_t ipaddr = {0};
-
     IP_SET_TYPE_VAL(ipaddr, IPADDR_TYPE_V4);
-    ip4addr_aton(hostname, ip_2_ip4(&ipaddr));
-
+    if(!ip4addr_aton(hostname, ip_2_ip4(&ipaddr))) {
+        UA_close(newSock);
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    }
     addr2.sin_family = AF_INET;
     addr2.sin_port = PP_HTONS(*port);
     inet_addr_from_ip4addr(&addr2.sin_addr, ip_2_ip4(&ipaddr));
-
     int error = UA_connect(newSock, (struct sockaddr*)&addr2, sizeof(addr2));
-    if(error != 0 &&
-       UA_ERRNO != UA_INPROGRESS &&
-       UA_ERRNO != UA_WOULDBLOCK) {
-        UA_LOG_SOCKET_ERRNO_WRAP(
-            UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                           "TCP\t| Connecting the socket to %s failed (%s)",
-                           hostname, errno_str));
+    if(error != 0 && UA_ERRNO != UA_INPROGRESS && UA_ERRNO != UA_WOULDBLOCK) {
         UA_close(newSock);
-        return UA_STATUSCODE_BADDISCONNECT;
-       }
-#endif
-
-    /* Allocate the UA_RegisteredFD */
+        return UA_STATUSCODE_BADCONNECTIONREJECTED;
+    }
     TCP_FD *newConn = (TCP_FD*)UA_calloc(1, sizeof(TCP_FD));
     if(!newConn) {
-        UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                       "TCP %u\t| Error allocating memory for the socket",
-                       (unsigned)newSock);
         UA_close(newSock);
         return UA_STATUSCODE_BADOUTOFMEMORY;
     }
+#endif
 
     newConn->rfd.fd = newSock;
     newConn->rfd.es = &pcm->cm.eventSource;
@@ -950,13 +1095,16 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
         UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                        "TCP\t| Registering the socket to connect to %s failed", hostname);
         UA_close(newSock);
+        TCP_clearCandidates(newConn);
         UA_free(newConn);
         return res;
     }
 
     /* Register internally in the EventSource */
     ZIP_INSERT(UA_FDTree, &pcm->fds, &newConn->rfd);
+    TCP_insertId(pcm, newConn);
     pcm->fdsSize++;
+    TCP_armConnectTimer(newConn);
 
     UA_LOG_INFO(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                 "TCP %u\t| Opening a connection to \"%s\" on port %s",
@@ -964,7 +1112,7 @@ TCP_openActiveConnection(UA_LWIPConnectionManager *pcm, const UA_KeyValueMap *pa
 
     /* Signal the new connection to the application as asynchronously opening */
     UA_UNLOCK(&el->elMutex);
-    connectionCallback(&pcm->cm, (uintptr_t)newSock,
+    connectionCallback(&pcm->cm, newConn->id,
                        application, &newConn->context,
                        UA_CONNECTIONSTATE_OPENING, &UA_KEYVALUEMAP_NULL,
                        UA_BYTESTRING_NULL);
@@ -1122,7 +1270,7 @@ static const char *tcpName = "tcp";
 UA_ConnectionManager *
 UA_ConnectionManager_new_LWIP_TCP(const UA_String eventSourceName) {
     UA_LWIPConnectionManager *cm = (UA_LWIPConnectionManager*)
-        UA_calloc(1, sizeof(UA_LWIPConnectionManager));
+        UA_calloc(1, sizeof(TCP_Manager));
     if(!cm)
         return NULL;
 
