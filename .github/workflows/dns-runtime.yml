@@ -1,0 +1,36 @@
+name: DNS runtime validation
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-check
+            mingw-w64-x86_64-python
+      - name: Build networking regression tests
+        run: |
+          cmake -S . -B build -GNinja -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DCMAKE_BUILD_TYPE=Debug -DUA_NAMESPACE_ZERO=MINIMAL -DUA_ENABLE_PUBSUB=OFF -DUA_ENABLE_PUBSUB_INFORMATIONMODEL=OFF -DUA_BUILD_UNIT_TESTS=ON -DUA_LOGLEVEL=100
+          cmake --build build --target check_eventloop check_eventloop_tcp check_eventloop_tcp_dns check_eventloop_udp check_eventloop_iocp -j4
+      - name: Run networking regression tests on Windows
+        run: ctest --test-dir build --output-on-failure -R '^check_eventloop(_tcp|_tcp_dns|_udp|_iocp)?$'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-${{ matrix.compiler }}-logs
+          path: build/Testing
