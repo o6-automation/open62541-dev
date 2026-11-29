@@ -6,7 +6,6 @@
 #ifdef UA_ARCHITECTURE_WIN32
 
 #include "eventloop_iocp.h"
-#include "../common/eventloop_tcp_log.h"
 
 #include "../../deps/mp_printf.h"
 #include <mswsock.h>

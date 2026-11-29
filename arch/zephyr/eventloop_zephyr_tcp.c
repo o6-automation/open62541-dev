@@ -11,7 +11,6 @@
 #include "eventloop_zephyr.h"
 
 #if defined(UA_ARCHITECTURE_ZEPHYR)
-#include "../common/eventloop_tcp_log.h"
 
 /* Configuration parameters */
 #define TCP_MANAGERPARAMS 2

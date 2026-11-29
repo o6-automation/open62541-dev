@@ -11,7 +11,6 @@
 
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 
-#include "../common/eventloop_tcp_log.h"
 
 /* Configuration parameters */
 #define TCP_MANAGERPARAMS 2
