@@ -12,6 +12,34 @@
 
 #if defined(UA_ARCHITECTURE_POSIX) && !defined(UA_ARCHITECTURE_LWIP)
 
+/* Numeric formatting only: logging must never perform another DNS lookup. */
+void
+UA_TCP_logAddress(const UA_Logger *logger, uintptr_t id, UA_LogLevel level,
+                  const char *action, const struct sockaddr *address,
+                  size_t addressLength, uintptr_t socket, int error) {
+    char host[64] = "?", port[6] = "?";
+    if(address) {
+        UA_getnameinfo(address, (socklen_t)addressLength, host, sizeof(host),
+                       port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV);
+    }
+    const char *left = (address && address->sa_family == AF_INET6) ? "[" : "";
+    const char *right = (address && address->sa_family == AF_INET6) ? "]" : "";
+    if(error) {
+        const char *description = strerror(error);
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s%s%s:%s failed: %s (%d)",
+                     id, left, host, right, port, description, error);
+    } else if(level == UA_LOGLEVEL_DEBUG) {
+        UA_LOG_DEBUG(logger, UA_LOGCATEGORY_NETWORK,
+                     "TCP %" PRIuPTR " | %s %s%s%s:%s (socket=%" PRIuPTR ")",
+                     id, action, left, host, right, port, socket);
+    } else {
+        UA_LOG_INFO(logger, UA_LOGCATEGORY_NETWORK,
+                    "TCP %" PRIuPTR " | %s %s%s%s:%s",
+                    id, action, left, host, right, port);
+    }
+}
+
 /*********/
 /* Timer */
 /*********/
