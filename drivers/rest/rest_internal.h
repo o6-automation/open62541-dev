@@ -71,7 +71,6 @@ typedef struct {
 /* An answer of the endpoint, parsed once */
 typedef struct {
     UA_StatusCode status;       /* Of the endpoint driver */
-    UA_UInt16 errorStatus;      /* A status of 400 or higher, else 0 */
     UA_StatusCode decodeStatus; /* BadDecodingError for a body that is not JSON */
     const UA_KeyValueMap *raw;  /* The result as the endpoint sent it */
     const UA_String *call;      /* The name of the call, NULL for a poll of a path */
@@ -81,10 +80,6 @@ typedef struct {
 } RestData;
 
 typedef void (*RestDataCallback)(void *context, const RestData *data);
-
-/* The status for the user of the data: the endpoint status, then
- * BadCommunicationError for an error status */
-UA_StatusCode restDataStatus(const RestData *data);
 
 UA_Logger *restLogger(const RestDriver *rd);
 

@@ -139,8 +139,9 @@ _UA_BEGIN_DECLS
  * ~~~~~~
  * The result of the endpoint driver for the last call (for HTTP ``status``,
  * ``headers`` and ``body``) and ``call`` [string] with the name of that call.
- * The chain stops at the first call that fails, or that has a ``status`` of
- * 400 or higher in its result (as HTTP reports errors).
+ * The chain stops at the first call that fails, i.e. with a bad status. The
+ * HTTP driver also reports an HTTP status of 400 or higher as a bad status.
+ * The result of a failed call is passed on, e.g. the body of an HTTP error.
  *
  * Polling
  * ~~~~~~~
@@ -173,7 +174,8 @@ _UA_BEGIN_DECLS
  *    contains exactly one nested driver, it can be left out.
  *
  * 0:method [string]
- *    The call that is sent with ``path``, for HTTP the method. Default
+ *    The call that is sent with ``path``, for HTTP the method. Default is
+ *    the default call of the endpoint (the empty call name), for HTTP
  *    ``GET``.
  *
  * 0:interval [double]
@@ -229,8 +231,7 @@ _UA_BEGIN_DECLS
  * Boolean, integers Int64 and other numbers Double. Arrays of one scalar type
  * become an array of that type (Double for mixed numbers), other arrays a
  * Variant array. ``null`` is an empty Variant. A body that is not JSON gives
- * the status ``BadDecodingError``. The body is not parsed for a ``status`` of
- * 400 or higher.
+ * the status ``BadDecodingError``. The body of a failed call is not parsed.
  *
  * Methods and Variables
  * ~~~~~~~~~~~~~~~~~~~~~
@@ -270,10 +271,8 @@ _UA_BEGIN_DECLS
  *      from the result key with the same name, or an object with ``type`` and
  *      ``from``, the path in the result (e.g. ``body.job.id``).
  *
- *    A method fails with the bad status of the call, with
- *    ``BadCommunicationError`` for a ``status`` of 400 or higher, or if an
- *    output is not found. Methods return asynchronously when the endpoint
- *    answers later.
+ *    A method fails with the bad status of the call, or if an output is not
+ *    found. Methods return asynchronously when the endpoint answers later.
  *
  * 0:variables [KeyValuePair array]
  *    The variables by name. Each variable has these keys:
@@ -311,7 +310,8 @@ _UA_BEGIN_DECLS
  *
  * - Without ``path``, ``poll`` and ``calls``, the endpoint itself is polled. A
  *   ``path`` is the input of the poll (for HTTP appended to the URL). The poll
- *   sends the call ``method``, default ``GET``.
+ *   sends the call ``method``, by default the default call of the endpoint
+ *   (for HTTP ``GET``).
  * - Calls without ``endpoint`` are sent to it.
  *
  * .. code-block:: json5
@@ -327,8 +327,8 @@ _UA_BEGIN_DECLS
  *
  * Events and Alarms
  * ~~~~~~~~~~~~~~~~~
- * When the polls start to fail, fail differently (e.g. HTTP status 404 after a
- * timeout) or work again, the driver creates an event. Failures have the
+ * When the polls start to fail, fail differently (e.g. ``BadNotFound`` after
+ * ``BadTimeout``) or work again, the driver creates an event. Failures have the
  * severity 500 (DeviceFailureEventType with the full namespace zero, else
  * BaseEventType), the recovery 100 (BaseEventType). The message is the text of
  * the log. The source is the object of the nodes, else the Server object.

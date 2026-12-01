@@ -493,14 +493,13 @@ methodDone(void *context, const RestData *data) {
     PendingCall *pc = (PendingCall *)context;
     ModelMethod *m = pc->method;
     ModelDriver *md = m->node.md;
-    UA_StatusCode status = restDataStatus(data);
-    if(data->errorStatus != 0)
-        UA_LOG_WARNING(getLogger(md), UA_LOGCATEGORY_SERVER,
-                       "REST driver \"%S\": The method \"%S\" got the "
-                       "status %u", md->drv.name, m->node.name,
-                       (unsigned)data->errorStatus);
+    UA_StatusCode status = data->status;
     if(status == UA_STATUSCODE_GOOD)
         status = fillOutputs(m, &data->result, pc->output);
+    else
+        UA_LOG_WARNING(getLogger(md), UA_LOGCATEGORY_SERVER,
+                       "REST driver \"%S\": The method \"%S\" failed (%s)",
+                       md->drv.name, m->node.name, UA_StatusCode_name(status));
     if(pc->inCallback) {
         pc->done = true;
         pc->status = status;
@@ -591,20 +590,13 @@ shouldLogFailure(ModelDriver *md, UA_StatusCode status, UA_StatusCode lastStatus
 }
 
 static void
-setVariableStatus(ModelVariable *v, UA_StatusCode status, UA_UInt16 errorStatus) {
+setVariableStatus(ModelVariable *v, UA_StatusCode status) {
     ModelDriver *md = v->node.md;
-    if(shouldLogFailure(md, status, v->lastStatus)) {
-        if(errorStatus != 0)
-            UA_LOG_WARNING(getLogger(md), UA_LOGCATEGORY_SERVER,
-                           "REST driver \"%S\": The variable \"%S\" could not be "
-                           "updated (status %u)", md->drv.name, v->node.name,
-                           (unsigned)errorStatus);
-        else
-            UA_LOG_WARNING(getLogger(md), UA_LOGCATEGORY_SERVER,
-                           "REST driver \"%S\": The variable \"%S\" could not be "
-                           "updated (%s)", md->drv.name, v->node.name,
-                           UA_StatusCode_name(status));
-    }
+    if(shouldLogFailure(md, status, v->lastStatus))
+        UA_LOG_WARNING(getLogger(md), UA_LOGCATEGORY_SERVER,
+                       "REST driver \"%S\": The variable \"%S\" could not be "
+                       "updated (%s)", md->drv.name, v->node.name,
+                       UA_StatusCode_name(status));
     v->lastStatus = status;
     writeStatus(md->drv.server, v->node.nodeId, status);
 }
@@ -612,8 +604,7 @@ setVariableStatus(ModelVariable *v, UA_StatusCode status, UA_UInt16 errorStatus)
 /* The paths of variables with a call start at the result, the others at the
  * polled data */
 static void
-updateVariable(ModelVariable *v, UA_StatusCode status, UA_UInt16 errorStatus,
-               const UA_Variant *root) {
+updateVariable(ModelVariable *v, UA_StatusCode status, const UA_Variant *root) {
     ModelDriver *md = v->node.md;
     UA_Variant value;
     UA_Variant_init(&value);
@@ -629,7 +620,7 @@ updateVariable(ModelVariable *v, UA_StatusCode status, UA_UInt16 errorStatus,
                         "updated again", md->drv.name, v->node.name);
         v->lastStatus = UA_STATUSCODE_GOOD;
     } else {
-        setVariableStatus(v, status, errorStatus);
+        setVariableStatus(v, status);
     }
     UA_Variant_clear(&value);
 }
@@ -641,7 +632,7 @@ variableCallDone(void *context, const RestData *data) {
     v->busy = false;
     md->polls--;
     if(md->drv.state == UA_LIFECYCLESTATE_STARTED)
-        updateVariable(v, restDataStatus(data), data->errorStatus, &data->result);
+        updateVariable(v, data->status, &data->result);
     finishStopIfDrained(md);
 }
 
@@ -659,7 +650,7 @@ variableCallback(UA_Server *server, void *data) {
     if(res != UA_STATUSCODE_GOOD) {
         v->busy = false;
         md->polls--;
-        setVariableStatus(v, res, 0);
+        setVariableStatus(v, res);
     }
 }
 
@@ -1191,7 +1182,7 @@ restLoadUpdate(RestDriver *rd, UA_StatusCode status, const RestData *data) {
         updateAutoNodes(md, status, data->data);
     for(size_t i = 0; i < md->variablesSize; i++) {
         if(!md->variables[i].node.call)
-            updateVariable(&md->variables[i], status, data->errorStatus, data->data);
+            updateVariable(&md->variables[i], status, data->data);
     }
 }
 

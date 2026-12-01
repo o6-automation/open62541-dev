@@ -28,11 +28,6 @@ driverParamsBoolean(const UA_KeyValueMap *map, const char *key);
 const UA_ByteString *
 driverParamsText(const UA_KeyValueMap *map, const char *key);
 
-/* The "status" of a result if it is 400 or higher (as HTTP reports errors),
- * else 0 */
-UA_UInt16
-driverErrorStatus(const UA_KeyValueMap *result);
-
 /* Zero-terminated copy. NULL is copied as an empty string. */
 char *
 driverCString(const UA_String *s);

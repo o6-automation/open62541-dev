@@ -2085,7 +2085,9 @@ struct UA_Driver {
      * drivers, see ``UA_Server_callDriver``. The input is only valid during
      * the method call. The callback is called exactly once, also if the call
      * fails asynchronously. If an error is returned, the callback is not
-     * called. */
+     * called. An empty call name is the default call of the driver, e.g.
+     * ``GET`` for HTTP. A driver without a default call returns
+     * ``BadNotFound``. */
     UA_StatusCode (*call)(UA_Driver *drv, const UA_String call,
                           const UA_KeyValueMap *input,
                           UA_DriverCallCallback callback, void *context);

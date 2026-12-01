@@ -98,6 +98,18 @@ failAllRequests(HttpDriver *hd, UA_StatusCode status) {
     }
 }
 
+/* An HTTP error status (RFC 9110, 15.5 and 15.6) as the status of the call */
+static UA_StatusCode
+errorStatus(UA_UInt16 status) {
+    if(status < 400)
+        return UA_STATUSCODE_GOOD;
+    if(status == 401 || status == 403)
+        return UA_STATUSCODE_BADUSERACCESSDENIED;
+    if(status == 404)
+        return UA_STATUSCODE_BADNOTFOUND;
+    return UA_STATUSCODE_BADCOMMUNICATIONERROR;
+}
+
 static HttpRequest *
 findRequest(HttpDriver *hd, const UA_KeyValueMap *params) {
     const UA_UInt32 *handle = (const UA_UInt32 *)
@@ -134,7 +146,10 @@ processResponse(HttpDriver *hd, const UA_KeyValueMap *params, UA_ByteString msg)
         return;
     const UA_StatusCode *requestStatus = (const UA_StatusCode *)
         getParam(params, "request-status", UA_TYPES_STATUSCODE);
-    finishRequest(req, requestStatus ? *requestStatus : UA_STATUSCODE_GOOD);
+    UA_StatusCode res = requestStatus ? *requestStatus : UA_STATUSCODE_GOOD;
+    if(res == UA_STATUSCODE_GOOD)
+        res = errorStatus(req->status);
+    finishRequest(req, res);
 }
 
 static void
@@ -214,8 +229,8 @@ static UA_StatusCode
 httpCall(UA_Driver *drv, const UA_String call, const UA_KeyValueMap *input,
          UA_DriverCallCallback callback, void *context) {
     HttpDriver *hd = (HttpDriver *)drv;
-    if(call.length == 0)
-        return UA_STATUSCODE_BADNOTFOUND;
+    static const UA_String get = UA_STRING_STATIC("GET");
+    const UA_String method = (call.length > 0) ? call : get; /* The default call */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(hd->connectionId == 0)
         res = openEndpointConnection(hd);
@@ -252,7 +267,7 @@ httpCall(UA_Driver *drv, const UA_String call, const UA_KeyValueMap *input,
     UA_KeyValuePair p[4];
     memset(p, 0, sizeof(p));
     p[0].key = UA_QUALIFIEDNAME(0, "method");
-    UA_Variant_setScalar(&p[0].value, (void *)(uintptr_t)&call,
+    UA_Variant_setScalar(&p[0].value, (void *)(uintptr_t)&method,
                          &UA_TYPES[UA_TYPES_STRING]);
     p[1].key = UA_QUALIFIEDNAME(0, "path");
     UA_Variant_setScalar(&p[1].value, &fullPath, &UA_TYPES[UA_TYPES_STRING]);
