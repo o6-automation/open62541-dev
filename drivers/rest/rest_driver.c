@@ -76,9 +76,7 @@ notifyCallbacks(void *context, UA_StatusCode status, const UA_KeyValueMap *resul
  * or changes. The end of a failure is logged once. A change is also reported
  * as an event or an alarm. */
 static void
-logPollStatus(RestDriver *rd, UA_StatusCode status, UA_UInt16 errorStatus) {
-    if(status == UA_STATUSCODE_GOOD && errorStatus != 0)
-        status = UA_STATUSCODE_BADCOMMUNICATIONERROR;
+logPollStatus(RestDriver *rd, UA_StatusCode status) {
     UA_Boolean changed = (status != rd->lastStatus);
     rd->lastStatus = status;
     if(!changed && (status == UA_STATUSCODE_GOOD ||
@@ -88,9 +86,6 @@ logPollStatus(RestDriver *rd, UA_StatusCode status, UA_UInt16 errorStatus) {
     UA_String message = UA_STRING_NULL;
     if(status == UA_STATUSCODE_GOOD)
         UA_String_format(&message, "REST driver \"%S\": Polls again", rd->drv.name);
-    else if(errorStatus != 0)
-        UA_String_format(&message, "REST driver \"%S\": The poll failed (status %u)",
-                         rd->drv.name, (unsigned)errorStatus);
     else
         UA_String_format(&message, "REST driver \"%S\": The poll failed (%s)",
                          rd->drv.name, UA_StatusCode_name(status));
@@ -109,14 +104,14 @@ void
 restPolled(RestDriver *rd, const RestData *data) {
     if(rd->drv.state != UA_LIFECYCLESTATE_STARTED)
         return;
-    UA_StatusCode status = restDataStatus(data);
+    UA_StatusCode status = data->status;
     if(status == UA_STATUSCODE_GOOD)
         status = data->decodeStatus;
-    logPollStatus(rd, status, data->errorStatus);
+    logPollStatus(rd, status);
     restLoadUpdate(rd, status, data);
 
-    /* The endpoint result plus "data", and "call" for a polled call. An error
-     * status in the result is a valid result for the application. */
+    /* The endpoint result plus "data", and "call" for a polled call. A failed
+     * call passes its result on, e.g. the HTTP status and body of an error. */
     const UA_KeyValueMap *raw = data->raw;
     UA_STACKARRAY(UA_KeyValuePair, pairs, raw->mapSize + 2);
     if(raw->mapSize > 0)
@@ -133,7 +128,7 @@ restPolled(RestDriver *rd, const RestData *data) {
                              (void *)(uintptr_t)data->call, &UA_TYPES[UA_TYPES_STRING]);
         result.mapSize++;
     }
-    notifyCallbacks(rd, (data->errorStatus != 0) ? data->status : status, &result);
+    notifyCallbacks(rd, status, &result);
 }
 
 /*************/

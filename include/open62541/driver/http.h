@@ -57,14 +57,17 @@ _UA_BEGIN_DECLS
  * Calls
  * ~~~~~
  * The name of the call is the HTTP method, e.g. ``GET``, ``POST`` or ``PUT``.
+ * The empty name, the default call of a driver, is ``GET``.
  *
  * Input: ``path`` [string] (appended to the path of the URL), ``headers``
  * [KeyValuePair array] (added to the default headers), ``body`` [string or
  * bytestring].
  *
  * Result: ``status`` [uint16] (HTTP status), ``headers`` [KeyValuePair array],
- * ``body`` [bytestring]. An HTTP error status is a valid result. The status
- * of the callback is bad only if the request could not be completed. */
+ * ``body`` [bytestring]. The status of the callback is bad if the request
+ * could not be completed, or for an HTTP status of 400 or higher:
+ * ``BadUserAccessDenied`` for 401 and 403, ``BadNotFound`` for 404, else
+ * ``BadCommunicationError``. The result of the answer is still passed. */
 
 extern UA_EXPORT const UA_DriverRegistration UA_HttpDriver_registration;
 

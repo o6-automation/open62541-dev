@@ -45,13 +45,6 @@ driverParamsText(const UA_KeyValueMap *map, const char *key) {
     return (const UA_ByteString *)v->data;
 }
 
-UA_UInt16
-driverErrorStatus(const UA_KeyValueMap *result) {
-    const UA_UInt16 *status = (const UA_UInt16 *)UA_KeyValueMap_getScalar(
-        result, UA_QUALIFIEDNAME(0, "status"), &UA_TYPES[UA_TYPES_UINT16]);
-    return (status && *status >= 400) ? *status : 0;
-}
-
 char *
 driverCString(const UA_String *s) {
     size_t length = s ? s->length : 0;

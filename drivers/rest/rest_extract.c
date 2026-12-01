@@ -7,8 +7,8 @@
 
 /* Extract: calls, chains, placeholders, polling and the endpoint. The endpoint
  * is any driver with calls: one by its name, or an own driver from an inline
- * definition such as { driver: "http", url: "https://..." }. The conventions
- * of the results, status and body, are read in extractResult only. */
+ * definition such as { driver: "http", url: "https://..." }. A failure is the
+ * bad status of the call. The body of a result is read in extractResult only. */
 
 #include "rest_internal.h"
 
@@ -48,7 +48,6 @@ extractResult(UA_StatusCode status, const UA_KeyValueMap *raw, const UA_String *
     d->status = status;
     d->raw = raw;
     d->call = call;
-    d->errorStatus = driverErrorStatus(raw);
     UA_KeyValuePair *pairs = NULL;
     UA_StatusCode res = UA_Array_copy(raw->map, raw->mapSize, (void **)&pairs,
                                       &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
@@ -56,8 +55,8 @@ extractResult(UA_StatusCode status, const UA_KeyValueMap *raw, const UA_String *
         return res;
     UA_Variant_setArray(&d->result, pairs, raw->mapSize,
                         &UA_TYPES[UA_TYPES_KEYVALUEPAIR]);
-    if(status != UA_STATUSCODE_GOOD || d->errorStatus != 0)
-        return UA_STATUSCODE_GOOD;
+    if(status != UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD; /* The body of an error is not parsed */
 
     UA_Variant *body = NULL;
     for(size_t i = 0; i < raw->mapSize && !body; i++) {
@@ -80,14 +79,6 @@ extractResult(UA_StatusCode status, const UA_KeyValueMap *raw, const UA_String *
     *body = tree;
     d->data = body;
     return UA_STATUSCODE_GOOD;
-}
-
-UA_StatusCode
-restDataStatus(const RestData *data) {
-    if(data->status != UA_STATUSCODE_GOOD)
-        return data->status;
-    return (data->errorStatus != 0) ?
-        UA_STATUSCODE_BADCOMMUNICATIONERROR : UA_STATUSCODE_GOOD;
 }
 
 /************/
@@ -440,7 +431,7 @@ callDone(void *context, UA_StatusCode status, const UA_KeyValueMap *result) {
     if(res != UA_STATUSCODE_GOOD)
         data.status = res;
 
-    if(restDataStatus(&data) != UA_STATUSCODE_GOOD ||
+    if(data.status != UA_STATUSCODE_GOOD ||
        run->current + 1 == run->chainSize) {
         finishRun(run, &data);
     } else {
@@ -550,16 +541,14 @@ pollCallback(UA_Server *server, void *context) {
         res = startRun(rd, *poll, NULL, NULL, pollCallDone, rd);
     } else {
         /* Without a path, the endpoint itself. The call is "method", by default
-         * GET. */
+         * the empty name: the endpoint decides, e.g. GET for HTTP. */
         const UA_String *p = driverParamsString(&rd->drv.params, "path");
         UA_KeyValuePair path;
         path.key = UA_QUALIFIEDNAME(0, "path");
         UA_Variant_setScalar(&path.value, (void *)(uintptr_t)p,
                              &UA_TYPES[UA_TYPES_STRING]);
         UA_KeyValueMap input = {p ? 1 : 0, &path};
-        static const UA_String get = UA_STRING_STATIC("GET");
-        const UA_String *m = driverParamsString(&rd->drv.params, "method");
-        char *method = driverCString(m ? m : &get);
+        char *method = driverCString(driverParamsString(&rd->drv.params, "method"));
         res = method ? callEndpoint(rd, endpointOf(rd, &UA_KEYVALUEMAP_NULL), method,
                                     &input, pollPathDone, rd) :
             UA_STATUSCODE_BADOUTOFMEMORY;

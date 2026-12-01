@@ -63,16 +63,18 @@ callIs(const UA_String *call, const char *name) {
     return UA_String_equal(call, &n);
 }
 
-/* The answer to GET, polled by a REST driver */
+/* The answer to the default call (the empty name), polled by a REST driver.
+ * The "status" in the result is data; a failure is the status of the call. */
 static const char *pollBody;
 static UA_UInt16 pollHttpStatus;
+static UA_StatusCode pollStatus;
 
 static UA_StatusCode
 deviceCall(UA_Driver *drv, const UA_String call, const UA_KeyValueMap *input,
            UA_DriverCallCallback callback, void *context) {
     (void)drv;
-    if(callIs(&call, "GET")) {
-        answer(callback, context, UA_STATUSCODE_GOOD, pollHttpStatus, pollBody, NULL);
+    if(call.length == 0) {
+        answer(callback, context, pollStatus, pollHttpStatus, pollBody, NULL);
     } else if(callIs(&call, "read")) {
         answer(callback, context, UA_STATUSCODE_GOOD, 200,
                "{\"speed\":12.5,\"job\":{\"name\":\"Milling\"},\"since\":"
@@ -80,7 +82,7 @@ deviceCall(UA_Driver *drv, const UA_String call, const UA_KeyValueMap *input,
     } else if(callIs(&call, "echo")) {
         answer(callback, context, UA_STATUSCODE_GOOD, 200, "", input);
     } else if(callIs(&call, "fail")) {
-        answer(callback, context, UA_STATUSCODE_GOOD, 500, "{}", NULL);
+        answer(callback, context, UA_STATUSCODE_BADCOMMUNICATIONERROR, 500, "{}", NULL);
     } else if(callIs(&call, "later")) {
         if(laterCallback)
             return UA_STATUSCODE_BADTOOMANYOPERATIONS;
@@ -399,6 +401,7 @@ static UA_Server *
 newPollingServer(const char *json) {
     pollBody = weatherToday;
     pollHttpStatus = 200;
+    pollStatus = UA_STATUSCODE_GOOD;
     UA_Server *s = UA_Server_newFromFile(UA_STRING((char *)(uintptr_t)json));
     ck_assert_ptr_nonnull(s);
     UA_ServerConfig *sc = UA_Server_getConfig(s);
@@ -516,14 +519,24 @@ START_TEST(NodesFollowChanges) {
 START_TEST(BadResultSetsStatus) {
     UA_Server *s = newPollingServer(nodesConfig);
     UA_Server_run_iterate(s, false);
-    pollHttpStatus = 500;
+    pollStatus = UA_STATUSCODE_BADCOMMUNICATIONERROR;
     nextPoll(s);
     UA_DataValue dv = readNode(s, "Weather.forecast1.start");
     ck_assert_uint_eq(dv.status, UA_STATUSCODE_BADCOMMUNICATIONERROR);
     UA_DataValue_clear(&dv);
 
-    pollHttpStatus = 200;
+    pollStatus = UA_STATUSCODE_GOOD;
     nextPoll(s);
+    assertInt(s, "Weather.forecast1.start", 1763510400000);
+    UA_Server_run_shutdown(s);
+    UA_Server_delete(s);
+} END_TEST
+
+/* A "status" in the result of a device is data, not a failure */
+START_TEST(StatusInResultIsData) {
+    UA_Server *s = newPollingServer(nodesConfig);
+    pollHttpStatus = 500;
+    UA_Server_run_iterate(s, false);
     assertInt(s, "Weather.forecast1.start", 1763510400000);
     UA_Server_run_shutdown(s);
     UA_Server_delete(s);
@@ -799,6 +812,7 @@ static Suite *testSuite_RestModel(void) {
     tcase_add_test(tcNodes, NodesFromData);
     tcase_add_test(tcNodes, NodesFollowChanges);
     tcase_add_test(tcNodes, BadResultSetsStatus);
+    tcase_add_test(tcNodes, StatusInResultIsData);
     tcase_add_test(tcNodes, NodesByName);
     tcase_add_test(tcNodes, NamespaceAndParent);
     tcase_add_test(tcNodes, NodesScale);

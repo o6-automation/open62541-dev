@@ -395,8 +395,8 @@ START_TEST(ChainStopsAtHttpError) {
                                            onResult, NULL), UA_STATUSCODE_GOOD);
     UA_KeyValueMap_clear(&input);
     ck_assert_uint_eq(results, 1);
-    ck_assert_uint_eq(resultStatus, UA_STATUSCODE_GOOD);
-    ck_assert_uint_eq(resultHttpStatus, 401);
+    ck_assert_uint_eq(resultStatus, UA_STATUSCODE_BADUSERACCESSDENIED);
+    ck_assert_uint_eq(resultHttpStatus, 401); /* The result of the error */
     ck_assert(equals(&resultCall, "login"));
     ck_assert(equals(&lastPath, "/api/login")); /* getJob was not sent */
 } END_TEST
@@ -721,7 +721,7 @@ START_TEST(HttpErrorIsNotParsed) {
     startPolled("missing", &c);
     UA_Server_run_iterate(server, false);
     ck_assert_uint_eq(c.results, 1);
-    ck_assert_uint_eq(c.status, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(c.status, UA_STATUSCODE_BADNOTFOUND);
     ck_assert_uint_eq(c.httpStatus, 404);
     ck_assert(UA_Variant_isEmpty(&c.data));
     clearPolled(&c);
@@ -1093,7 +1093,8 @@ START_TEST(FailureEvents) {
     ck_assert_uint_eq(eventSeverity, 500);
     UA_NodeId object = UA_NODEID_STRING(1, "ev");
     ck_assert(UA_NodeId_equal(&eventSource, &object));
-    UA_String expected = UA_STRING("REST driver \"ev\": The poll failed (status 503)");
+    UA_String expected =
+        UA_STRING("REST driver \"ev\": The poll failed (BadCommunicationError)");
     ck_assert(UA_String_equal(&eventMessage, &expected));
 
     /* No event while the failure stays the same */
