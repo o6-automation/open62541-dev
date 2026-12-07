@@ -423,6 +423,15 @@ UA_OpenSSL_Policy_newContext_generic(UA_SecurityPolicy *securityPolicy,
                                      const UA_Logger *logger);
 
 UA_StatusCode
+UA_OpenSSL_updateLocalCertificate(UA_SecurityPolicy *securityPolicy,
+                                  EVP_PKEY **localPrivateKey,
+                                  EVP_PKEY **csrLocalPrivateKey,
+                                  UA_ByteString *localCertThumbprint,
+                                  int keyType,
+                                  const UA_ByteString newCertificate,
+                                  const UA_ByteString newPrivateKey);
+
+UA_StatusCode
 UA_OpenSSL_SecurityPolicy_updateCertificate_generic(UA_SecurityPolicy *securityPolicy,
                                                     const UA_ByteString newCertificate,
                                                     const UA_ByteString newPrivateKey);

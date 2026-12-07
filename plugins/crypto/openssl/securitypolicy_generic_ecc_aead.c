@@ -419,41 +419,10 @@ eccAead_updateCertificateAndPrivateKey(UA_SecurityPolicy *securityPolicy,
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    /* Set the certificate */
-    UA_ByteString_clear(&securityPolicy->localCertificate);
-    retval = UA_OpenSSL_LoadLocalCertificate(&newCertificate,
-                                             &securityPolicy->localCertificate,
-                                             params->certKeyType);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
-    /* Set the new private key */
-    EVP_PKEY_free(pc->localPrivateKey);
-    pc->localPrivateKey = UA_OpenSSL_LoadPrivateKey(&newPrivateKey);
-    if(!pc->localPrivateKey) {
-        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-        goto error;
-    }
-
-    /* Update the thumbprint */
-    UA_ByteString_clear(&pc->localCertThumbprint);
-    retval = UA_Openssl_X509_GetCertificateThumbprint(&securityPolicy->localCertificate,
-                                                      &pc->localCertThumbprint, true);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto error;
-
-    return UA_STATUSCODE_GOOD;
-
-error:
-    UA_LOG_ERROR(securityPolicy->logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                 "Could not update certificate and private key");
-    /* Through the policy's own clear. The context is gone afterwards: a later
-     * clear must not free it a second time. */
-    if(securityPolicy->policyContext) {
-        securityPolicy->clear(securityPolicy);
-        securityPolicy->policyContext = NULL;
-    }
-    return retval;
+    return UA_OpenSSL_updateLocalCertificate(
+        securityPolicy, &pc->localPrivateKey, &pc->csrLocalPrivateKey,
+        &pc->localCertThumbprint, params->certKeyType, newCertificate,
+        newPrivateKey);
 }
 
 /*******************/

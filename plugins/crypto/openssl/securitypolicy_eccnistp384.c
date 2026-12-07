@@ -124,35 +124,9 @@ updateCertificateAndPrivateKey_sp_EccNistP384(UA_SecurityPolicy *securityPolicy,
 
     Policy_Context_EccNistP384 *pc =
         (Policy_Context_EccNistP384 *)securityPolicy->policyContext;
-
-    UA_ByteString_clear(&securityPolicy->localCertificate);
-    UA_StatusCode retval = UA_OpenSSL_LoadLocalCertificate(
-        &newCertificate, &securityPolicy->localCertificate,
-        EVP_PKEY_EC);
-    if(retval != UA_STATUSCODE_GOOD)
-        return retval;
-
-    EVP_PKEY_free(pc->localPrivateKey);
-    pc->localPrivateKey = UA_OpenSSL_LoadPrivateKey(&newPrivateKey);
-    if(!pc->localPrivateKey) {
-        retval = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-        goto error;
-    }
-
-    UA_ByteString_clear(&pc->localCertThumbprint);
-    retval = UA_Openssl_X509_GetCertificateThumbprint(&securityPolicy->localCertificate,
-                                                      &pc->localCertThumbprint, true);
-    if(retval != UA_STATUSCODE_GOOD)
-        goto error;
-
-    return UA_STATUSCODE_GOOD;
-
-error:
-    UA_LOG_ERROR(securityPolicy->logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                 "Could not update certificate and private key");
-    if(securityPolicy->policyContext)
-        UA_Policy_EccNistP384_Clear_Context(securityPolicy);
-    return retval;
+    return UA_OpenSSL_updateLocalCertificate(
+        securityPolicy, &pc->localPrivateKey, &pc->csrLocalPrivateKey,
+        &pc->localCertThumbprint, EVP_PKEY_EC, newCertificate, newPrivateKey);
 }
 
 static UA_StatusCode

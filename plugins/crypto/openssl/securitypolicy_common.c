@@ -1695,18 +1695,13 @@ UA_OpenSSL_Policy_newContext_generic(UA_SecurityPolicy *securityPolicy,
 }
 
 UA_StatusCode
-UA_OpenSSL_SecurityPolicy_updateCertificate_generic(UA_SecurityPolicy *securityPolicy,
-                                                    const UA_ByteString newCertificate,
-                                                    const UA_ByteString newPrivateKey) {
-    if(securityPolicy == NULL)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    if(securityPolicy->policyContext == NULL)
-        return UA_STATUSCODE_BADINTERNALERROR;
-
-    openssl_PolicyContext *pc =
-        (openssl_PolicyContext *)securityPolicy->policyContext;
-
+UA_OpenSSL_updateLocalCertificate(UA_SecurityPolicy *securityPolicy,
+                                  EVP_PKEY **localPrivateKey,
+                                  EVP_PKEY **csrLocalPrivateKey,
+                                  UA_ByteString *localCertThumbprint,
+                                  int keyType,
+                                  const UA_ByteString newCertificate,
+                                  const UA_ByteString newPrivateKey) {
     UA_Boolean isLocalKey = false;
     if(newPrivateKey.length <= 0) {
         if(UA_CertificateUtils_comparePublicKeys(&newCertificate, &securityPolicy->localCertificate) == 0)
@@ -1716,16 +1711,15 @@ UA_OpenSSL_SecurityPolicy_updateCertificate_generic(UA_SecurityPolicy *securityP
     UA_ByteString certificate = UA_BYTESTRING_NULL;
     UA_ByteString thumbprint = UA_BYTESTRING_NULL;
     UA_StatusCode retval =
-        UA_OpenSSL_LoadLocalCertificate(&newCertificate, &certificate,
-                                        pc->keyType);
+        UA_OpenSSL_LoadLocalCertificate(&newCertificate, &certificate, keyType);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    EVP_PKEY *privateKey = pc->localPrivateKey;
+    EVP_PKEY *privateKey = *localPrivateKey;
     if(newPrivateKey.length > 0)
         privateKey = UA_OpenSSL_LoadPrivateKey(&newPrivateKey);
     else if(!isLocalKey)
-        privateKey = pc->csrLocalPrivateKey;
+        privateKey = *csrLocalPrivateKey;
 
     if(!privateKey) {
         retval = UA_STATUSCODE_BADNOTSUPPORTED;
@@ -1752,16 +1746,16 @@ UA_OpenSSL_SecurityPolicy_updateCertificate_generic(UA_SecurityPolicy *securityP
     UA_ByteString_clear(&securityPolicy->localCertificate);
     securityPolicy->localCertificate = certificate;
 
-    UA_ByteString_clear(&pc->localCertThumbprint);
-    pc->localCertThumbprint = thumbprint;
+    UA_ByteString_clear(localCertThumbprint);
+    *localCertThumbprint = thumbprint;
 
     if(newPrivateKey.length > 0) {
-        EVP_PKEY_free(pc->localPrivateKey);
-        pc->localPrivateKey = privateKey;
+        EVP_PKEY_free(*localPrivateKey);
+        *localPrivateKey = privateKey;
     } else if(!isLocalKey) {
-        EVP_PKEY_free(pc->localPrivateKey);
-        pc->localPrivateKey = pc->csrLocalPrivateKey;
-        pc->csrLocalPrivateKey = NULL;
+        EVP_PKEY_free(*localPrivateKey);
+        *localPrivateKey = *csrLocalPrivateKey;
+        *csrLocalPrivateKey = NULL;
     }
 
     return UA_STATUSCODE_GOOD;
@@ -1773,6 +1767,20 @@ error:
     if(newPrivateKey.length > 0)
         EVP_PKEY_free(privateKey);
     return retval;
+}
+
+UA_StatusCode
+UA_OpenSSL_SecurityPolicy_updateCertificate_generic(UA_SecurityPolicy *securityPolicy,
+                                                    const UA_ByteString newCertificate,
+                                                    const UA_ByteString newPrivateKey) {
+    if(securityPolicy == NULL || securityPolicy->policyContext == NULL)
+        return UA_STATUSCODE_BADINTERNALERROR;
+
+    openssl_PolicyContext *pc =
+        (openssl_PolicyContext *)securityPolicy->policyContext;
+    return UA_OpenSSL_updateLocalCertificate(
+        securityPolicy, &pc->localPrivateKey, &pc->csrLocalPrivateKey,
+        &pc->localCertThumbprint, pc->keyType, newCertificate, newPrivateKey);
 }
 
 UA_StatusCode
