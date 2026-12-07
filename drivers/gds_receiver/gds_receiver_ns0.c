@@ -107,15 +107,19 @@ writeGroupVariables(UA_GDSReceiverContext *ctx) {
             certificateTypes[certificateTypesSize++] = knownCertificateTypes[i];
     }
 
-    UA_String supportedPrivateKeyFormats[2] =
-        {UA_STRING("PEM"), UA_STRING("PKCS8")};
-    size_t supportedPrivateKeyFormatsSize = 2;
+    UA_String supportedPrivateKeyFormats[UA_GDSRECEIVER_PRIVATEKEYFORMATS];
+    size_t supportedPrivateKeyFormatsSize =
+        UA_GDSReceiver_getPrivateKeyFormats(ctx, supportedPrivateKeyFormats);
 
     /* Set variables. The server writes the MaxTrustListSize of the config at
      * startup. Update savedVariableIds when more variables are written. */
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
+    /* An empty array means that a PrivateKey cannot be pushed. A pointer with
+     * length zero would be read as a scalar, so pass NULL. */
     retval |= writeGDSNs0VariableArray(server, UA_NS0ID(SERVERCONFIGURATION_SUPPORTEDPRIVATEKEYFORMATS),
-                                       supportedPrivateKeyFormats, supportedPrivateKeyFormatsSize,
+                                       supportedPrivateKeyFormatsSize > 0 ?
+                                       supportedPrivateKeyFormats : NULL,
+                                       supportedPrivateKeyFormatsSize,
                                        &UA_TYPES[UA_TYPES_STRING]);
 
     retval |= writeGDSNs0VariableArray(server, UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP_CERTIFICATETYPES),
