@@ -251,19 +251,32 @@ generateFieldMetaData(UA_Server *server, UA_PublishedDataSet *pds,
         const UA_DataType *currentDataType =
             UA_findDataTypeWithCustom(&fieldMetaData->dataType,
                                       server->config.customDataTypes);
+        if(!currentDataType) {
+            /* Abstract DataTypes (e.g. Number) have no UA_DataType. A
+             * variable of such a type can hold values of different concrete
+             * types, so the field has the BuiltInType Variant. */
+            UA_LOG_DEBUG_DATASET(server->config.logging, pds,
+                                 "MetaData creation: No DataType description "
+                                 "found, using the BuiltInType Variant");
+            fieldMetaData->builtInType =
+                (UA_Byte)UA_TYPES[UA_TYPES_VARIANT].typeId.identifier.numeric;
+        } else {
 #ifdef UA_ENABLE_TYPEDESCRIPTION
-        UA_LOG_DEBUG_DATASET(server->config.logging, pds,
-                             "MetaData creation: Found DataType %s",
-                             currentDataType->typeName);
+            UA_LOG_DEBUG_DATASET(server->config.logging, pds,
+                                 "MetaData creation: Found DataType %s",
+                                 currentDataType->typeName);
 #endif
-        /* Check if the datatype is a builtInType, if yes set the builtinType. */
-        if(currentDataType->typeKind <= UA_DATATYPEKIND_ENUM)
-            fieldMetaData->builtInType = (UA_Byte)currentDataType->typeId.identifier.numeric;
+            /* Check if the datatype is a builtInType, if yes set the builtinType. */
+            if(currentDataType->typeKind <= UA_DATATYPEKIND_ENUM)
+                fieldMetaData->builtInType =
+                    (UA_Byte)currentDataType->typeId.identifier.numeric;
+        }
         /* set the maxStringLength attribute */
         if(field->config.field.variable.maxStringLength != 0){
-            if(currentDataType->typeKind == UA_DATATYPEKIND_BYTESTRING ||
-            currentDataType->typeKind == UA_DATATYPEKIND_STRING ||
-            currentDataType->typeKind == UA_DATATYPEKIND_LOCALIZEDTEXT) {
+            if(currentDataType &&
+               (currentDataType->typeKind == UA_DATATYPEKIND_BYTESTRING ||
+                currentDataType->typeKind == UA_DATATYPEKIND_STRING ||
+                currentDataType->typeKind == UA_DATATYPEKIND_LOCALIZEDTEXT)) {
                 fieldMetaData->maxStringLength = field->config.field.variable.maxStringLength;
             } else {
                 UA_LOG_WARNING_DATASET(server->config.logging, pds,
