@@ -119,9 +119,17 @@ struct UA_AccessControl {
                                   const UA_NodeId *nodeId, void *nodeContext);
 
 #ifdef UA_ENABLE_SUBSCRIPTIONS_EVENTS
-    /* Allow reception of events
-     * The nodes to be checked are the source node (event origin) and the
-     * event type node.*/
+    /* Allow a Session to receive an Event. This is called for every
+     * Event-MonitoredItem of a Session that the Event would be delivered to.
+     * Returning false suppresses the Event for that MonitoredItem.
+     *
+     * sourceNodeId is the SourceNode of the Event (not the notifier the
+     * MonitoredItem is registered on). typeNodeId is the EventType of the
+     * Event. The node contexts are NULL if the node is not in the
+     * information model. The callback is not called for the adminSession.
+     * If the EventType cannot be resolved, the Event is not delivered to
+     * Sessions (fail closed). With UA_ENABLE_RBAC, the RECEIVEEVENTS
+     * permission is checked in addition to this callback. */
     UA_Boolean (*allowReceiveEvents)(UA_Server *server, UA_AccessControl *ac,
                                      const UA_NodeId *sessionId, void *sessionContext,
                                      const UA_NodeId *sourceNodeId, void *sourceNodeContext,

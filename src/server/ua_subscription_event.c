@@ -1660,24 +1660,40 @@ setHistoricalEvent(UA_Server *server, const UA_NodeId *emitNode,
 }
 #endif
 
-/* Utility function to fetch the event type node from the various possible locations.*/
-static const UA_Node*
-getEventTypeNode(UA_FilterEvalContext *ctx) {
-    /* Read the /EventType event field */
+/* Resolve the /EventType field of the Event the same way an EventFilter sees
+ * it: From the user-defined event fields, then from the event instance, then
+ * from ed->eventType. This is a server-internal lookup for the AccessControl
+ * check and not a read on behalf of the client. So the adminSession is used
+ * with a separate context that does not touch the field cache of the main
+ * evaluation. */
+static UA_StatusCode
+resolveEventTypeId(UA_Server *server, const UA_EventDescription *ed,
+                   UA_NodeId *outTypeId) {
     static UA_QualifiedName eventTypeName = {0, UA_STRING_STATIC("EventType")};
     UA_SimpleAttributeOperand sao;
     UA_SimpleAttributeOperand_init(&sao);
     sao.attributeId = UA_ATTRIBUTEID_VALUE;
     sao.browsePath = &eventTypeName;
     sao.browsePathSize = 1;
+
+    UA_FilterEvalContext tctx;
+    UA_FilterEvalContext_init(&tctx);
+    tctx.server = server;
+    tctx.session = &server->adminSession;
+    tctx.ed = *ed;
+
     UA_Variant eventType;
     UA_Variant_init(&eventType);
-    if(UA_STATUSCODE_GOOD != resolveSAO(ctx, &sao, &eventType))
-        return NULL;
-
-    const UA_Node *typeNode = UA_NODESTORE_GET(ctx->server, (UA_NodeId*) eventType.data);
-    UA_Variant_clear(&eventType);
-    return typeNode;
+    UA_StatusCode res = resolveSAO(&tctx, &sao, &eventType);
+    if(res == UA_STATUSCODE_GOOD) {
+        if(UA_Variant_hasScalarType(&eventType, &UA_TYPES[UA_TYPES_NODEID]))
+            res = UA_NodeId_copy((const UA_NodeId*)eventType.data, outTypeId);
+        else
+            res = UA_STATUSCODE_BADTYPEMISMATCH;
+    }
+    UA_Variant_clear(&eventType); /* Respects UA_VARIANT_DATA_NODELETE */
+    UA_FilterEvalContext_reset(&tctx);
+    return res;
 }
 
 #define EMIT_REFS_ROOT_COUNT 4
@@ -1781,6 +1797,15 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
     /* ctx.session is set below for each MonitoredItem */
     /* ctx.filter is set below for each MonitoredItem */
 
+    /* State for the allowReceiveEvents AccessControl check. The EventType is
+     * resolved lazily for the first MonitoredItem that needs the check. So
+     * there is no overhead without the callback or without listeners. */
+    UA_Boolean recvEvLookupDone = false;
+    UA_Boolean recvEvResolved = false;
+    UA_NodeId recvEvTypeId = UA_NODEID_NULL;
+    void *recvEvTypeContext = NULL;
+    void *recvEvSourceContext = NULL;
+
     /* Create / resolve the EventId and copy into outEventId */
     if(outEventId) {
         ctx.session = &server->adminSession;
@@ -1789,14 +1814,7 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             res = UA_ByteString_copy(&ctx.eventId, outEventId);
         UA_FilterEvalContext_reset(&ctx);
         if(res != UA_STATUSCODE_GOOD)
-            return res;
-    }
-
-    const UA_Node *evTypeNode = getEventTypeNode(&ctx);
-    if(!evTypeNode) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER,
-                     "Events: Could not fetch event type node");
-        return UA_STATUSCODE_BADINTERNALERROR;
+            goto cleanup;
     }
 
     /* Loop over all nodes that emit this event instance */
@@ -1836,23 +1854,6 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             /* Filter on the MonitoredItemId */
             if(ed->monitoredItemId && *ed->monitoredItemId != mon->monitoredItemId)
                 continue;
-
-            /* Check ReceiveEvents permission */
-            if(sub->session && server->config.accessControl.allowReceiveEvents) {
-                if(!server->config.accessControl.
-                    allowReceiveEvents(server, &server->config.accessControl,
-                                       &sub->session->sessionId, sub->session->context,
-                                       &node->head.nodeId, node->head.context,
-                                       &evTypeNode->head.nodeId, evTypeNode->head.context)
-                ) {
-                    UA_LOG_INFO_SUBSCRIPTION(server->config.logging, mon->subscription,
-                                             "Session %N is not allowed to receive "
-                                             "event of type %N from source %N",
-                                             sub->session->sessionId, evTypeNode->head.nodeId,
-                                             node->head.nodeId);
-                    continue;
-                }
-            }
 
             /* Get the EventFilter from the MonitoredItem */
             if(!UA_ExtensionObject_hasDecodedType(&mon->parameters.filter,
@@ -1896,6 +1897,46 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
             }
 #endif
 
+            /* Ask the AccessControl plugin whether the Session may receive the
+             * Event. The adminSession is exempt, as for the other AccessControl
+             * callbacks. Fail closed: If the EventType cannot be resolved, the
+             * Event is not delivered to the MonitoredItem. A denied Event is
+             * skipped silently like for RBAC, so nothing is disclosed to the
+             * client. */
+            if(server->config.accessControl.allowReceiveEvents &&
+               ctx.session != &server->adminSession) {
+                if(!recvEvLookupDone) {
+                    recvEvLookupDone = true;
+                    UA_StatusCode lookupRes =
+                        resolveEventTypeId(server, ed, &recvEvTypeId);
+                    recvEvResolved = (lookupRes == UA_STATUSCODE_GOOD);
+                    if(recvEvResolved) {
+                        /* The contexts stay NULL for unknown nodes */
+                        getNodeContext(server, recvEvTypeId, &recvEvTypeContext);
+                        getNodeContext(server, ed->sourceNode, &recvEvSourceContext);
+                    } else {
+                        UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
+                                       "Events: Could not resolve the EventType for "
+                                       "the ReceiveEvents check (%s). The Event is not "
+                                       "delivered to Sessions.",
+                                       UA_StatusCode_name(lookupRes));
+                    }
+                }
+                if(!recvEvResolved ||
+                   !server->config.accessControl.
+                   allowReceiveEvents(server, &server->config.accessControl,
+                                      &ctx.session->sessionId, ctx.session->context,
+                                      &ed->sourceNode, recvEvSourceContext,
+                                      &recvEvTypeId, recvEvTypeContext)) {
+                    UA_LOG_DEBUG_SUBSCRIPTION(server->config.logging, sub,
+                                              "MonitoredItem %" PRIi32 " | The "
+                                              "AccessControl does not allow to "
+                                              "receive the Event",
+                                              mon->monitoredItemId);
+                    continue;
+                }
+            }
+
             /* Evaluate the where-clause and create a notification */
             res = UA_MonitoredItem_addEvent(mon, &ctx);
             UA_FilterEvalContext_reset(&ctx);
@@ -1916,9 +1957,9 @@ createEvent(UA_Server *server, const UA_EventDescription *ed,
 #endif
     }
 
-    UA_NODESTORE_RELEASE(server, evTypeNode);
-
     /* Clean up and return */
+ cleanup:
+    UA_NodeId_clear(&recvEvTypeId);
     if(outEventId && res != UA_STATUSCODE_GOOD)
         UA_ByteString_clear(outEventId);
     UA_Array_delete(emitNodes, emitNodesSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
