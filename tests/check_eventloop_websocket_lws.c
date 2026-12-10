@@ -814,6 +814,39 @@ START_TEST(clientRejectsWebSocketHostnameMismatch) {
 }
 END_TEST
 
+/* An application that checks host names in its own certificate verification
+ * can turn off the second check in the TLS layer */
+START_TEST(clientAcceptsHostnameMismatchWithoutVerification) {
+    UA_UInt16 port = 0;
+    UA_ConnectionManager *ws = NULL;
+    UA_Server *server = startWebSocketServer(&port, &ws, false);
+    UA_ServerConfig *serverConfig = UA_Server_getConfig(server);
+
+    UA_ClientConfig clientConfig;
+    memset(&clientConfig, 0, sizeof(clientConfig));
+    addClientWebSocketManager(serverConfig->eventLoop, true);
+    clientConfig.eventLoop = serverConfig->eventLoop;
+    clientConfig.externalEventLoop = true;
+    ck_assert_uint_eq(UA_ClientConfig_setDefault(&clientConfig),
+                      UA_STATUSCODE_GOOD);
+    clientConfig.timeout = 1000;
+    clientConfig.noReconnect = true;
+    clientConfig.noTlsHostnameVerification = true;
+    UA_Client *client = UA_Client_newWithConfig(&clientConfig);
+    ck_assert_ptr_nonnull(client);
+    char clientUrl[128];
+    snprintf(clientUrl, sizeof(clientUrl),
+             "opc.wss://localhost:%u/opcua", (unsigned)port);
+
+    ck_assert_uint_eq(UA_Client_connect(client, clientUrl), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Client_disconnect(client), UA_STATUSCODE_GOOD);
+    UA_Client_delete(client);
+
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    UA_Server_delete(server);
+}
+END_TEST
+
 #ifdef UA_ENABLE_ENCRYPTION
 START_TEST(clientServerEncryptedWebSocketRoundtrip) {
     UA_UInt16 port = 0;
@@ -1103,6 +1136,7 @@ int main(void) {
     tcase_add_test(tc, clientServerWebSocketRoundtrip);
     tcase_add_test(tc, clientRejectsUntrustedWebSocketServer);
     tcase_add_test(tc, clientRejectsWebSocketHostnameMismatch);
+    tcase_add_test(tc, clientAcceptsHostnameMismatchWithoutVerification);
 #ifdef UA_ENABLE_ENCRYPTION
     tcase_add_test(tc, clientServerEncryptedWebSocketRoundtrip);
 #endif

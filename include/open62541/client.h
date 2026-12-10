@@ -695,6 +695,11 @@ struct UA_ClientConfig {
     UA_UInt16 httpTimeout;           /* HTTP binding/request timeout in seconds */
     UA_UInt32 httpMaxMsgSize;        /* Maximum encoded HTTP message size */
     UA_UInt32 httpMaxDecompressedMsgSize; /* Maximum expanded HTTP response */
+    UA_Boolean noTlsHostnameVerification; /* opc.https and opc.wss: don't check
+                                           * that the server's TLS certificate
+                                           * names the host of the EndpointUrl.
+                                           * For applications whose certificate
+                                           * verification checks it itself. */
 
     /* Endpoint Selection
      * ~~~~~~~~~~~~~~~~~~

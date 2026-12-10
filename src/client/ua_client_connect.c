@@ -2847,6 +2847,12 @@ initConnect(UA_Client *client) {
             params[paramsSize].key = UA_QUALIFIEDNAME(0, "tls");
             UA_Variant_setScalar(&params[paramsSize++].value, &useSSL,
                                  &UA_TYPES[UA_TYPES_BOOLEAN]);
+            UA_Boolean verifyHostname = false;
+            if(useSSL && client->config.noTlsHostnameVerification) {
+                params[paramsSize].key = UA_QUALIFIEDNAME(0, "tls-verify-hostname");
+                UA_Variant_setScalar(&params[paramsSize++].value, &verifyHostname,
+                                     &UA_TYPES[UA_TYPES_BOOLEAN]);
+            }
 
             params[paramsSize].key =
                 UA_QUALIFIEDNAME(0, "recv-max-message-size");

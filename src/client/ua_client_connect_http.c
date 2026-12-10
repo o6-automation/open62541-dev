@@ -42,6 +42,9 @@ __Client_openHttpConnection(UA_Client *client, UA_ConnectionManager *cm,
     ADD_HTTP_PARAM("address", (void *)(uintptr_t)hostname, UA_TYPES_STRING);
     ADD_HTTP_PARAM("path", (void *)(uintptr_t)requestPath, UA_TYPES_STRING);
     ADD_HTTP_PARAM("tls", &useTls, UA_TYPES_BOOLEAN);
+    UA_Boolean verifyHostname = false;
+    if(useTls && client->config.noTlsHostnameVerification)
+        ADD_HTTP_PARAM("tls-verify-hostname", &verifyHostname, UA_TYPES_BOOLEAN);
     ADD_HTTP_PARAM("timeout", &client->config.httpTimeout, UA_TYPES_UINT16);
     ADD_HTTP_PARAM("recv-max-message-size", &client->config.httpMaxMsgSize,
                    UA_TYPES_UINT32);
