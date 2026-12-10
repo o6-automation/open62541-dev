@@ -168,6 +168,24 @@ addClientWebSocketManager(UA_EventLoop *el, UA_Boolean trusted) {
     ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
 }
 
+#ifdef UA_ENABLE_ENCRYPTION
+/* The CertificateGroup decides and trusts nothing */
+static void
+addEmptyTrustWebSocketManager(UA_EventLoop *el) {
+    UA_TlsConfig tls = testTlsConfig(NULL, NULL, NULL);
+    UA_TrustListDataType list;
+    UA_TrustListDataType_init(&list);
+    list.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    UA_NodeId id = UA_NODEID_NUMERIC(0, 1);
+    tls.verification.mode = UA_TLSVERIFY_OWNED;
+    ck_assert_uint_eq(UA_CertificateGroup_Memorystore(&tls.verification.group.owned,
+        &id, &list, UA_Log_Stdout, NULL), UA_STATUSCODE_GOOD);
+    UA_ConnectionManager *cm = UA_ConnectionManager_new_LWS_WebSocket(UA_STRING("test-wss-client"), &tls);
+    ck_assert_ptr_nonnull(cm);
+    ck_assert_uint_eq(el->registerEventSource(el, &cm->eventSource), UA_STATUSCODE_GOOD);
+}
+#endif
+
 static UA_Client *
 newTrustedWebSocketClient(UA_ServerConfig *serverConfig) {
     UA_ClientConfig clientConfig;
@@ -785,6 +803,38 @@ START_TEST(clientRejectsUntrustedWebSocketServer) {
 }
 END_TEST
 
+#ifdef UA_ENABLE_ENCRYPTION
+/* The client reports why the TLS handshake failed, not BadConnectionRejected */
+START_TEST(clientReportsUntrustedWebSocketServer) {
+    UA_UInt16 port = 0;
+    UA_ConnectionManager *ws = NULL;
+    UA_Server *server = startWebSocketServer(&port, &ws, false);
+    UA_ServerConfig *serverConfig = UA_Server_getConfig(server);
+
+    UA_ClientConfig clientConfig;
+    memset(&clientConfig, 0, sizeof(clientConfig));
+    addEmptyTrustWebSocketManager(serverConfig->eventLoop);
+    clientConfig.eventLoop = serverConfig->eventLoop;
+    clientConfig.externalEventLoop = true;
+    ck_assert_uint_eq(UA_ClientConfig_setDefault(&clientConfig),
+                      UA_STATUSCODE_GOOD);
+    clientConfig.timeout = 1000;
+    UA_Client *client = UA_Client_newWithConfig(&clientConfig);
+    ck_assert_ptr_nonnull(client);
+    char clientUrl[128];
+    snprintf(clientUrl, sizeof(clientUrl),
+             "opc.wss://127.0.0.1:%u/opcua", (unsigned)port);
+
+    ck_assert_uint_eq(UA_Client_connect(client, clientUrl),
+                      UA_STATUSCODE_BADCERTIFICATEUNTRUSTED);
+    UA_Client_delete(client);
+
+    ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
+    UA_Server_delete(server);
+}
+END_TEST
+#endif
+
 START_TEST(clientRejectsWebSocketHostnameMismatch) {
     UA_UInt16 port = 0;
     UA_ConnectionManager *ws = NULL;
@@ -806,7 +856,8 @@ START_TEST(clientRejectsWebSocketHostnameMismatch) {
     snprintf(clientUrl, sizeof(clientUrl),
              "opc.wss://localhost:%u/opcua", (unsigned)port);
 
-    ck_assert_uint_ne(UA_Client_connect(client, clientUrl), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Client_connect(client, clientUrl),
+                      UA_STATUSCODE_BADCERTIFICATEHOSTNAMEINVALID);
     UA_Client_delete(client);
 
     ck_assert_uint_eq(UA_Server_run_shutdown(server), UA_STATUSCODE_GOOD);
@@ -1102,6 +1153,9 @@ int main(void) {
     tcase_add_test(tc, clientServerPlainWebSocketRoundtrip);
     tcase_add_test(tc, clientServerWebSocketRoundtrip);
     tcase_add_test(tc, clientRejectsUntrustedWebSocketServer);
+#ifdef UA_ENABLE_ENCRYPTION
+    tcase_add_test(tc, clientReportsUntrustedWebSocketServer);
+#endif
     tcase_add_test(tc, clientRejectsWebSocketHostnameMismatch);
 #ifdef UA_ENABLE_ENCRYPTION
     tcase_add_test(tc, clientServerEncryptedWebSocketRoundtrip);

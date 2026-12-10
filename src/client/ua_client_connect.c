@@ -2576,6 +2576,20 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         /* Clean up the channel and set the status to CLOSED */
         UA_SecureChannel_clear(&client->channel);
 
+        /* The transport reports why it closed the connection, e.g. a failed
+         * certificate verification of a TLS WebSocket connection. That status
+         * ends the connect attempt; a retry would fail the same way. */
+        const UA_StatusCode *closeStatus = (const UA_StatusCode *)
+            UA_KeyValueMap_getScalar(params, UA_QUALIFIEDNAME(0, "status"),
+                                     &UA_TYPES[UA_TYPES_STATUSCODE]);
+        if(closeStatus && *closeStatus != UA_STATUSCODE_GOOD &&
+           client->connectStatus == UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                           "The connection was closed with status %s",
+                           UA_StatusCode_name(*closeStatus));
+            setConnectStatus(client, *closeStatus);
+        }
+
         /* The connection closed before it actually opened. Since we are
          * connecting asynchronously, this happens when the transport connection
          * fails. Try to fall back on the initial EndpointUrl. */
