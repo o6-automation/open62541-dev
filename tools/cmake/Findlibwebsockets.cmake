@@ -20,6 +20,20 @@ FIND_LIBRARY ( LIBWEBSOCKETS_LIBRARIES NAMES websockets
 
 GET_FILENAME_COMPONENT( LIBWEBSOCKETS_LIBRARY_DIR ${LIBWEBSOCKETS_LIBRARIES} PATH )
 
+# On Apple, the async DNS resolver of libwebsockets 5.1 and newer reads the
+# system resolver configuration through SystemConfiguration and CoreFoundation.
+# A static library cannot carry these dependencies, so add them here.
+IF ( APPLE AND LIBWEBSOCKETS_LIBRARIES MATCHES "\\.a$"
+     AND EXISTS "${LIBWEBSOCKETS_INCLUDE_DIR}/lws_config.h" )
+    FILE ( STRINGS "${LIBWEBSOCKETS_INCLUDE_DIR}/lws_config.h" _LWS_ASYNC_DNS
+           REGEX "^#define LWS_WITH_SYS_ASYNC_DNS$" )
+    IF ( _LWS_ASYNC_DNS )
+        SET ( LIBWEBSOCKETS_LIBRARIES ${LIBWEBSOCKETS_LIBRARIES}
+              "-framework CoreFoundation" "-framework SystemConfiguration" )
+    ENDIF ( )
+    UNSET ( _LWS_ASYNC_DNS )
+ENDIF ( )
+
 IF ( LIBWEBSOCKETS_INCLUDE_DIR )
     IF ( LIBWEBSOCKETS_LIBRARIES )
         SET ( LIBWEBSOCKETS_FOUND TRUE )
