@@ -124,6 +124,34 @@ if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
     add_example(client_event_filter_queries events/client_filter_queries.c)
 endif()
 
+# Server with all features for interoperability testing. The optional
+# features (encryption, RBAC, PubSub, ...) are detected in the code.
+if(UA_ENABLE_SUBSCRIPTIONS_EVENTS AND UA_NAMESPACE_ZERO STREQUAL "FULL")
+    add_example(sample_server sample_server/main.c
+                sample_server/sample_server.h
+                sample_server/sample_util.c
+                sample_server/sample_util.h
+                sample_server/security.c
+                sample_server/addressspace.c
+                sample_server/methods.c
+                sample_server/events.c
+                sample_server/extras.c
+                sample_server/pubsub.c)
+    if(UA_ENABLE_ENCRYPTION_MBEDTLS AND MBEDTLS_INCLUDE_DIRS)
+        # For the mbedTLS version check of the ECC SecurityPolicies
+        target_include_directories(sample_server PRIVATE ${MBEDTLS_INCLUDE_DIRS})
+    endif()
+    if(UNIX AND NOT APPLE)
+        # libm is a private dependency of a shared open62541
+        target_link_libraries(sample_server m)
+    endif()
+endif()
+
+# Local Discovery Server on port 4840 for the sample server
+add_example(sample_lds sample_server/sample_lds.c
+            sample_server/sample_util.c
+            sample_server/sample_util.h)
+
 if(UA_ENABLE_JSON_ENCODING)
     add_example(server_json_config server_json_config.c)
     add_example(client_json_config client_json_config.c)
@@ -177,6 +205,25 @@ if(UA_ENABLE_LWS)
 endif()
 
 add_subdirectory(nodeset)
+
+# The sample programs load the DI companion specification (OPC 10000-100).
+# nodeset/ generates it with the full namespace zero. With DI in
+# UA_INFORMATION_MODEL_AUTOLOAD the library contains it already.
+if(UA_NODESET_DI_TARGET AND TARGET ${UA_NODESET_DI_TARGET} AND
+   NOT "DI" IN_LIST UA_INFORMATION_MODEL_AUTOLOAD)
+    # The sources are generated in nodeset/. The GENERATED property is
+    # directory-scoped (CMP0118), so set it here as well.
+    set_source_files_properties(${UA_NODESET_DI_SOURCES} ${UA_TYPES_DI_SOURCES}
+                                PROPERTIES GENERATED TRUE)
+    foreach(sample_target sample_server sample_lds)
+        if(TARGET ${sample_target})
+            target_sources(${sample_target} PRIVATE ${UA_NODESET_DI_SOURCES}
+                           ${UA_TYPES_DI_SOURCES})
+            target_compile_definitions(${sample_target} PRIVATE SAMPLE_ENABLE_DI)
+            add_dependencies(${sample_target} ${UA_NODESET_DI_TARGET})
+        endif()
+    endforeach()
+endif()
 
 ####################
 #  Example PubSub  #
