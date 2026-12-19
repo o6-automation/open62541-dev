@@ -914,6 +914,11 @@ decryptAndVerifyChunk(UA_SecureChannel *channel,
     const UA_ByteString content = {chunk->length - sigsize, chunk->data};
     const UA_ByteString sig = {sigsize, chunk->data + chunk->length - sigsize};
 
+    /* Require the SequenceHeader and one message byte before reading padding. */
+    const size_t minPayload = UA_SECURECHANNEL_SEQUENCEHEADER_LENGTH + 1;
+    UA_CHECK(offset <= content.length && content.length - offset >= minPayload,
+             return UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+
     /* OPC UA Part 6 v1.05.07 §6.7.5 "ChannelThumbprint" (only for the first
      * OPN exchange and only for SecurityPolicies with
      * secureChannelEnhancements = true). For the *first* OPN only:
@@ -1000,10 +1005,7 @@ decryptAndVerifyChunk(UA_SecureChannel *channel,
                              (long unsigned)padSize);
     }
 
-    /* Verify the content length. The encrypted payload has to be at least 9
-     * bytes long: 8 byte for the SequenceHeader and one byte for the actual
-     * message */
-    UA_CHECK(offset + padSize + sigsize + 9 <= chunk->length,
+    UA_CHECK(padSize <= content.length - offset - minPayload,
              UA_LOG_ERROR_CHANNEL(sp->logger, channel, "Impossible padding value");
              return UA_STATUSCODE_BADSECURITYCHECKSFAILED);
 

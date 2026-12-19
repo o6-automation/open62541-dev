@@ -765,6 +765,22 @@ START_TEST(SecureChannel_receiveSymmetricMessage_minimumPayload) {
         ck_assert_uint_eq(chunk.length, 16 + 8 + payloadSize);
 } END_TEST
 
+START_TEST(SecureChannel_receiveSymmetricMessage_truncatedExtraPadding) {
+    testChannel.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    keySizes.sym_enc_keyLen = 4096; /* The policy uses two padding-size bytes. */
+    keySizes.sym_sig_size = 31;
+
+    /* A successful policy callback leaves only one byte before the signature. */
+    UA_Byte raw[32] = {0};
+    UA_ByteString chunk = {sizeof(raw), raw};
+    UA_StatusCode res = decryptAndVerifyChunk(&testChannel,
+                                              &dummyPolicy.symSignatureAlgorithm,
+                                              &dummyPolicy.symEncryptionAlgorithm,
+                                              UA_MESSAGETYPE_MSG, &chunk, 16);
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    ck_assert_uint_eq(chunk.length, sizeof(raw));
+} END_TEST
+
 START_TEST(SecureChannel_sendSymmetricMessage_invalidParameters) {
     // initialize dummy message
     UA_ReadRequest dummyMessage;
@@ -1884,6 +1900,8 @@ testSuite_SecureChannel(void) {
     tcase_add_test(tc_sendSymmetricMessage, SecureChannel_sendSymmetricMessage_modeSign);
     tcase_add_test(tc_sendSymmetricMessage, SecureChannel_sendSymmetricMessage_modeSignAndEncrypt);
     tcase_add_loop_test(tc_sendSymmetricMessage, SecureChannel_receiveSymmetricMessage_minimumPayload, 0, 12);
+    tcase_add_test(tc_sendSymmetricMessage,
+                   SecureChannel_receiveSymmetricMessage_truncatedExtraPadding);
     suite_add_tcase(s, tc_sendSymmetricMessage);
 
     TCase *tc_processBuffer = tcase_create("Test chunk assembly");
