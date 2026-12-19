@@ -868,6 +868,8 @@ decryptAndVerifyChunk(UA_SecureChannel *channel,
                 UA_LOG_WARNING_CHANNEL(sp->logger, channel,
                                        "AEAD decryption/verification failed");
                 return res);
+            UA_assert(cipher.data == chunk->data + offset);
+            UA_assert(cipher.length <= chunk->length - offset);
             chunk->length = cipher.length + offset;
         } else if(channel->securityMode == UA_MESSAGESECURITYMODE_SIGN) {
             /* Sign-only: verify the auth tag without decryption */
@@ -898,6 +900,8 @@ decryptAndVerifyChunk(UA_SecureChannel *channel,
         UA_ByteString cipher = {chunk->length - offset, chunk->data + offset};
         res = encryptionAlgorithm->decrypt(sp, cc, &cipher);
         UA_CHECK_STATUS(res, return res);
+        UA_assert(cipher.data == chunk->data + offset);
+        UA_assert(cipher.length <= chunk->length - offset);
         chunk->length = cipher.length + offset;
     }
 

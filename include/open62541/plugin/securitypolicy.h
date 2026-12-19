@@ -147,7 +147,9 @@ typedef struct {
      * @param policy The SecurityPolicy to which the callback belongs.
      * @param channelContext The channelContext which contains information about
      *        the keys needed to decrypt the message.
-     * @param data The data to decrypt. The decryption is done in place. */
+     * @param data The data to decrypt. The decryption is done in place.
+     *        On success, data->data remains unchanged and data->length must not
+     *        exceed its input length. */
     UA_StatusCode (*decrypt)(const UA_SecurityPolicy *policy,
                              void *channelContext, UA_ByteString *data);
 
