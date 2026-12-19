@@ -962,6 +962,8 @@ extractCompleteChunk(UA_SecureChannel *channel, UA_Chunk *chunk,
 
 UA_StatusCode
 UA_SecureChannel_loadBuffer(UA_SecureChannel *channel, const UA_ByteString buffer) {
+    UA_assert(buffer.length == 0 || buffer.data != NULL);
+
     /* Append to the previous unprocessed buffer */
     if(channel->unprocessed.length > 0) {
         UA_assert(channel->unprocessedCopied == true);
