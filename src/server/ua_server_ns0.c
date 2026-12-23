@@ -880,7 +880,7 @@ writeNs0ServerProfileArray(UA_Server *server, UA_Boolean startup) {
     return res;
 }
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
 static UA_StatusCode
 writeNs0Variable(UA_Server *server, UA_UInt32 id, void *v, const UA_DataType *type) {
     UA_Variant var;
@@ -1037,7 +1037,9 @@ minimalServerObject(UA_Server *server) {
     return retval;
 }
 
-#else
+#endif /* !UA_GENERATED_NAMESPACE_ZERO */
+
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
 
 static void
 addModellingRules(UA_Server *server) {
@@ -1069,6 +1071,10 @@ addModellingRules(UA_Server *server) {
     addRef(server, UA_NS0ID(SERVER_SERVERCAPABILITIES_MODELLINGRULES),
            UA_NS0ID(HASCOMPONENT), UA_NS0ID(MODELLINGRULE_OPTIONALPLACEHOLDER), true);
 }
+
+#endif /* !UA_NAMESPACE_ZERO_MINIMAL */
+
+#ifdef UA_GENERATED_NAMESPACE_ZERO
 
 /* Add optional nodes that the Nodeset2.xml does not instantiate although the
  * NodeIds are reserved. Workaround for missing nodes like `ApplicationNames`
@@ -1178,7 +1184,8 @@ configureNS0(UA_Server *server) {
     UA_NodeId currTime = UA_NS0ID(SERVER_SERVERSTATUS_CURRENTTIME);
     retVal |= writeMinimumSamplingIntervalAttribute(server, currTime, 100.0);
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO
+/* Generated and externally supplied namespaces are configured alike */
+#ifndef UA_NAMESPACE_ZERO_MINIMAL
 
     /* ShutDownReason */
     UA_LocalizedText shutdownReason;
@@ -1345,7 +1352,7 @@ configureNS0(UA_Server *server) {
      * written at startup by writeNs0MaxTrustListSize. */
 #endif
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+#if defined(UA_GENERATED_NAMESPACE_ZERO_FULL) || !defined(UA_GENERATED_NAMESPACE_ZERO)
     /* OPCUANamespaceMetadata - DefaultAccessRestrictions */
     {
         UA_AccessRestrictionType defaultAccessRestrictions = UA_ACCESSRESTRICTIONTYPE_NONE;
@@ -1416,7 +1423,7 @@ configureNS0(UA_Server *server) {
     retVal |= writeNs0Variable(server, UA_NS0ID_HISTORYSERVERCAPABILITIES_DELETEATTIMECAPABILITY,
                                &server->config.deleteAtTimeDataCapability, &UA_TYPES[UA_TYPES_BOOLEAN]);
 
-#ifdef UA_GENERATED_NAMESPACE_ZERO_FULL
+#if defined(UA_GENERATED_NAMESPACE_ZERO_FULL) || !defined(UA_GENERATED_NAMESPACE_ZERO)
     /* HistoryServerCapabilities - ServerTimestampSupported */
     {
         UA_Boolean serverTimestampSupported = true;
@@ -1480,7 +1487,7 @@ configureNS0(UA_Server *server) {
      * Nodeset2.xml. So we add the references manually. */
     addModellingRules(server);
 
-#endif /* UA_GENERATED_NAMESPACE_ZERO */
+#endif /* !UA_NAMESPACE_ZERO_MINIMAL */
 
     return retVal;
 }
@@ -1601,13 +1608,12 @@ initNS0_dataSources(UA_Server *server) {
     /* Configure NS0: write values, delete unused nodes, add references */
     retVal |= configureNS0(server);
 
-    if(retVal != UA_STATUSCODE_GOOD) {
+    /* The external NS0 does not have to contain all nodes. If only such nodes
+     * were missing, the combined StatusCodes are still BadNodeIdUnknown. */
+    if(retVal != UA_STATUSCODE_GOOD && retVal != UA_STATUSCODE_BADNODEIDUNKNOWN)
         UA_LOG_WARNING(server->config.logging, UA_LOGCATEGORY_SERVER,
-                       "Some NS0 configuration operations failed: %s "
-                       "(this may be normal if some nodes don't exist in ROM)",
+                       "Some NS0 configuration operations failed (%s)",
                        UA_StatusCode_name(retVal));
-        /* Don't fail - some nodes may simply not exist in the ROM */
-    }
 
     return UA_STATUSCODE_GOOD;
 }
