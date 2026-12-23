@@ -447,14 +447,18 @@ stallCallback(UA_ConnectionManager *manager, uintptr_t id, void *application,
         stallServerId = id;
 }
 
-/* Start the EventLoop with the send-timeout, listen on a free port and
- * connect a peer with a 4 kB receive buffer. Returns the peer's socket; the
- * server side of the connection is stallServerId. */
-static int
-stallConnect(UA_UInt32 timeout) {
+/* Start the EventLoop with the limits for blocked sends and listen on a free
+ * port */
+static void
+stallListen(UA_UInt32 timeout, UA_UInt32 totalTimeout) {
     setupEL();
     UA_KeyValueMap_setScalar(&cm->eventSource.params, UA_QUALIFIEDNAME(0, "send-timeout"),
                              &timeout, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_KeyValueMap_setScalar(&cm->eventSource.params, UA_QUALIFIEDNAME(0, "send-total-timeout"),
+                             &totalTimeout, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_UInt32 maxSockets = 8;
+    UA_KeyValueMap_setScalar(&cm->eventSource.params, UA_QUALIFIEDNAME(0, "max-connections"),
+                             &maxSockets, &UA_TYPES[UA_TYPES_UINT32]);
     ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
 
     UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
@@ -465,12 +469,17 @@ stallConnect(UA_UInt32 timeout) {
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "address"), &address, &UA_TYPES[UA_TYPES_STRING]);
     UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"), &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
     stallPort = 0;
-    stallServerId = 0;
     ck_assert_uint_eq(cm->openConnection(cm, &params, NULL, NULL, stallCallback),
                       UA_STATUSCODE_GOOD);
     UA_KeyValueMap_clear(&params);
     ck_assert_uint_ne(stallPort, 0);
+}
 
+/* Connect a peer with a 4 kB receive buffer. Returns the peer's socket; the
+ * server side of the connection is stallServerId. */
+static int
+stallPeer(void) {
+    stallServerId = 0;
     int peer = socket(AF_INET, SOCK_STREAM, 0);
     ck_assert_int_ge(peer, 0);
     int rcvbuf = 4096;
@@ -487,6 +496,22 @@ stallConnect(UA_UInt32 timeout) {
     return peer;
 }
 
+/* Send until a send fails. Returns how long that took: filling the buffers
+ * takes next to no time, the rest is waiting. */
+static UA_DateTime
+stallSend(uintptr_t id) {
+    UA_StatusCode res = UA_STATUSCODE_GOOD;
+    UA_DateTime t0 = UA_DateTime_nowMonotonic();
+    for(unsigned i = 0; i < 1000 && res == UA_STATUSCODE_GOOD; i++) {
+        UA_ByteString buf;
+        ck_assert_uint_eq(cm->allocNetworkBuffer(cm, id, &buf, 1u << 16), UA_STATUSCODE_GOOD);
+        memset(buf.data, 'x', buf.length);
+        res = cm->sendWithConnection(cm, id, NULL, &buf);
+    }
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADCONNECTIONCLOSED);
+    return UA_DateTime_nowMonotonic() - t0;
+}
+
 static void
 stallTeardown(int peer) {
     close(peer);
@@ -500,7 +525,8 @@ stallTeardown(int peer) {
 
 START_TEST(sendTimeoutToPeerThatDoesNotRead) {
     /* The peer never calls recv */
-    int peer = stallConnect(300);
+    stallListen(300, 0);
+    int peer = stallPeer();
 
     /* Accepted sockets are non-blocking: Linux does not pass O_NONBLOCK on
      * from the listen socket */
@@ -508,18 +534,7 @@ START_TEST(sendTimeoutToPeerThatDoesNotRead) {
     ck_assert(fl >= 0 && (fl & O_NONBLOCK) != 0);
 
     /* Fill the peer's window until a send gives up */
-    UA_StatusCode res = UA_STATUSCODE_GOOD;
-    UA_DateTime failedAfter = 0;
-    for(unsigned i = 0; i < 1000 && res == UA_STATUSCODE_GOOD; i++) {
-        UA_ByteString buf;
-        ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallServerId, &buf, 1u << 16),
-                          UA_STATUSCODE_GOOD);
-        memset(buf.data, 'x', buf.length);
-        UA_DateTime t0 = UA_DateTime_nowMonotonic();
-        res = cm->sendWithConnection(cm, stallServerId, NULL, &buf);
-        failedAfter = UA_DateTime_nowMonotonic() - t0;
-    }
-    ck_assert_uint_eq(res, UA_STATUSCODE_BADCONNECTIONCLOSED);
+    UA_DateTime failedAfter = stallSend(stallServerId);
     ck_assert_int_ge(failedAfter, 250 * UA_DATETIME_MSEC);
     ck_assert_int_lt(failedAfter, 5 * UA_DATETIME_SEC);
     stallTeardown(peer);
@@ -542,10 +557,12 @@ static void *
 slowReader(void *arg) {
     SlowReader *r = (SlowReader*)arg;
     static char chunk[1u << 16];
-    while(r->got < SLOW_TOTAL) {
+    while(true) {
         usleep(150 * 1000);
         size_t burst = 0;
-        while(burst < SLOW_BURST && r->got < SLOW_TOTAL) {
+        while(burst < SLOW_BURST) {
+            if(r->got >= SLOW_TOTAL)
+                return NULL;
             ssize_t n = recv(r->fd, chunk, sizeof(chunk), 0);
             if(n <= 0)
                 return NULL;
@@ -553,11 +570,11 @@ slowReader(void *arg) {
             r->got += (size_t)n;
         }
     }
-    return NULL;
 }
 
 START_TEST(sendTimeoutKeepsSlowPeer) {
-    int peer = stallConnect(500);
+    stallListen(500, 0);
+    int peer = stallPeer();
     UA_ByteString buf;
     ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallServerId, &buf, SLOW_TOTAL),
                       UA_STATUSCODE_GOOD);
@@ -575,6 +592,97 @@ START_TEST(sendTimeoutKeepsSlowPeer) {
     ck_assert_int_ge(took, 1000 * UA_DATETIME_MSEC);
     stallTeardown(peer);
 } END_TEST
+
+/* The same peer with a limit for the sends of one iteration: the progress it
+ * makes does not help */
+START_TEST(sendTotalTimeoutClosesSlowPeer) {
+    stallListen(5000, 600);
+    int peer = stallPeer();
+    UA_ByteString buf;
+    ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallServerId, &buf, SLOW_TOTAL),
+                      UA_STATUSCODE_GOOD);
+    memset(buf.data, 'x', buf.length);
+    SlowReader r = {peer, 0};
+    pthread_t reader;
+    ck_assert_int_eq(pthread_create(&reader, NULL, slowReader, &r), 0);
+
+    UA_DateTime t0 = UA_DateTime_nowMonotonic();
+    UA_StatusCode res = cm->sendWithConnection(cm, stallServerId, NULL, &buf);
+    UA_DateTime took = UA_DateTime_nowMonotonic() - t0;
+    ck_assert_uint_eq(res, UA_STATUSCODE_BADCONNECTIONCLOSED);
+    ck_assert_int_ge(took, 550 * UA_DATETIME_MSEC);
+    ck_assert_int_lt(took, 4 * UA_DATETIME_SEC); /* not the send-timeout */
+    shutdown(peer, SHUT_RDWR);
+    pthread_join(reader, NULL);
+    stallTeardown(peer);
+} END_TEST
+
+/* The first peer uses up the limit of the iteration. The next one may still
+ * wait for a poll interval. The next iteration has the full limit again. */
+START_TEST(sendTotalTimeoutPerIteration) {
+    stallListen(5000, 1000);
+    int peers[3];
+    uintptr_t ids[3];
+    for(size_t i = 0; i < 3; i++) {
+        peers[i] = stallPeer();
+        ids[i] = stallServerId;
+    }
+    UA_DateTime first = stallSend(ids[0]);
+    UA_DateTime second = stallSend(ids[1]);
+    ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
+    UA_DateTime third = stallSend(ids[2]);
+    ck_assert_int_ge(first, 900 * UA_DATETIME_MSEC);
+    ck_assert_int_ge(second, 90 * UA_DATETIME_MSEC);
+    ck_assert_int_lt(second, 800 * UA_DATETIME_MSEC);
+    ck_assert_int_ge(third, 900 * UA_DATETIME_MSEC);
+    ck_assert_int_lt(third, 4 * UA_DATETIME_SEC); /* not the send-timeout */
+    close(peers[0]);
+    close(peers[1]);
+    stallTeardown(peers[2]);
+} END_TEST
+
+#ifdef __linux__
+/* A peer that reads 100 kB/s without a pause. Linux reports the socket as
+ * writable when a third of the send buffer is free, here after more than a
+ * second. The send must notice the progress before that. */
+#define STEADY_TOTAL (700u * 1000u)
+
+static void *
+steadyReader(void *arg) {
+    SlowReader *r = (SlowReader*)arg;
+    char chunk[1000];
+    while(r->got < STEADY_TOTAL) {
+        usleep(10 * 1000);
+        ssize_t n = recv(r->fd, chunk, sizeof(chunk), 0);
+        if(n <= 0)
+            break;
+        r->got += (size_t)n;
+    }
+    return NULL;
+}
+
+START_TEST(sendTimeoutKeepsSteadyPeer) {
+    stallListen(500, 0);
+    int peer = stallPeer();
+    int sndbuf = 200 * 1000; /* Linux doubles it */
+    ck_assert_int_eq(setsockopt((int)stallServerId, SOL_SOCKET, SO_SNDBUF,
+                                &sndbuf, sizeof(sndbuf)), 0);
+    UA_ByteString buf;
+    ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallServerId, &buf, STEADY_TOTAL),
+                      UA_STATUSCODE_GOOD);
+    memset(buf.data, 'x', buf.length);
+    SlowReader r = {peer, 0};
+    pthread_t reader;
+    ck_assert_int_eq(pthread_create(&reader, NULL, steadyReader, &r), 0);
+    UA_StatusCode res = cm->sendWithConnection(cm, stallServerId, NULL, &buf);
+    if(res != UA_STATUSCODE_GOOD)
+        shutdown(peer, SHUT_RDWR);
+    pthread_join(reader, NULL);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(r.got, STEADY_TOTAL);
+    stallTeardown(peer);
+} END_TEST
+#endif
 #endif
 
 int main(void) {
@@ -584,6 +692,11 @@ int main(void) {
     tcase_add_test(tc, listenTCPReuseRejectsDuplicateAndAllowsRestart);
     tcase_add_test(tc, sendTimeoutToPeerThatDoesNotRead);
     tcase_add_test(tc, sendTimeoutKeepsSlowPeer);
+    tcase_add_test(tc, sendTotalTimeoutClosesSlowPeer);
+    tcase_add_test(tc, sendTotalTimeoutPerIteration);
+#ifdef __linux__
+    tcase_add_test(tc, sendTimeoutKeepsSteadyPeer);
+#endif
 #endif
     tcase_add_test(tc, listenTCP);
     tcase_add_test(tc, listenTCPAddressArrayUsesPerElementLength);
