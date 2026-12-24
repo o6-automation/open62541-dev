@@ -3282,8 +3282,11 @@ UA_Client_startListeningForReverseConnect(UA_Client *client,
     client->channel.connectionId = 0;
 
     setConnectStatus(client, initSecurityPolicy(client, NULL));
-    if(client->connectStatus != UA_STATUSCODE_GOOD)
-        return client->connectStatus;
+    if(client->connectStatus != UA_STATUSCODE_GOOD) {
+        res = client->connectStatus;
+        unlockClient(client);
+        return res;
+    }
 
     UA_EventLoop *el = client->config.eventLoop;
     if(!el) {
