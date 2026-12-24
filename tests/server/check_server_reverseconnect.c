@@ -13,6 +13,7 @@
 
 #include "server/ua_server_internal.h"
 #include "server/ua_services.h"
+#include "client/ua_client_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -216,6 +217,43 @@ START_TEST(listenAndTeardown) {
     ck_assert(clientCallbackStates[1] == UA_SECURECHANNELSTATE_CLOSING ||
               clientCallbackStates[1] == UA_SECURECHANNELSTATE_CLOSED);
 
+} END_TEST
+
+static void *clientLockTaken; /* Not NULL once the other thread had the lock */
+
+THREAD_CALLBACK(takeClientLock) {
+    lockClient(client);
+    unlockClient(client);
+    UA_atomic_xchg(&clientLockTaken, (void*)0x01);
+    return 0;
+}
+
+/* Listening is refused if the selected endpoint has a SecurityPolicy that the
+ * client cannot use. The client must not stay locked afterwards. The lock is
+ * recursive, so only another thread notices. */
+START_TEST(refusedListenUnlocksClient) {
+    lockClient(client);
+    UA_String_clear(&client->endpoint.securityPolicyUri);
+    client->endpoint.securityPolicyUri = UA_STRING_ALLOC("urn:unknown-policy");
+    unlockClient(client);
+
+    const UA_String listenHost = UA_STRING("127.0.0.1");
+    UA_StatusCode ret =
+        UA_Client_startListeningForReverseConnect(client, &listenHost, 1,
+                                                  reverseListenPort);
+    ck_assert_uint_eq(ret, UA_STATUSCODE_BADINTERNALERROR);
+
+    UA_atomic_xchg(&clientLockTaken, NULL);
+    THREAD_HANDLE other;
+    THREAD_CREATE(other, takeClientLock);
+    time_t deadline = time(NULL) + 5; /* Not the fake clock */
+    while(!UA_atomic_load(&clientLockTaken) && time(NULL) < deadline)
+        ;
+    UA_Boolean taken = (UA_atomic_load(&clientLockTaken) != NULL);
+    if(!taken)
+        unlockClient(client); /* Let the other thread and the teardown finish */
+    THREAD_JOIN(other);
+    ck_assert_msg(taken, "The client is still locked after a refused listen");
 } END_TEST
 
 START_TEST(noListenWhileConnected) {
@@ -512,6 +550,7 @@ int main(void) {
     TCase *tc_call = tcase_create("basics");
     tcase_add_checked_fixture(tc_call, setup, teardown);
     tcase_add_test(tc_call, listenAndTeardown);
+    tcase_add_test(tc_call, refusedListenUnlocksClient);
     tcase_add_test(tc_call, noListenWhileConnected);
     tcase_add_test(tc_call, addBeforeStart);
     tcase_add_test(tc_call, addAfterStart);
