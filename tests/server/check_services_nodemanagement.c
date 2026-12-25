@@ -2313,6 +2313,27 @@ START_TEST(AddReferenceType_RemoteSupertype) {
     UA_BrowseResult_clear(&br);
 } END_TEST
 
+static const UA_NodeId *
+noReferenceTypeId(UA_Nodestore *ns, UA_Byte refTypeIndex) {
+    (void)ns; (void)refTypeIndex;
+    return NULL;
+}
+
+/* A nodestore that needs memory to look up the ReferenceType can fail */
+START_TEST(DeleteNode_NoReferenceTypeId) {
+    UA_NodeId objects = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    UA_NodeId id = addObjInstance(objects, "noRefTypeId");
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    const UA_NodeId *(*getReferenceTypeId)(UA_Nodestore *, UA_Byte) = ns->getReferenceTypeId;
+    ns->getReferenceTypeId = noReferenceTypeId;
+    UA_StatusCode st = UA_Server_deleteNode(server, id, true);
+    ns->getReferenceTypeId = getReferenceTypeId;
+    ck_assert_uint_eq(st, UA_STATUSCODE_GOOD);
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, id, &nc),
+                      UA_STATUSCODE_BADNODEIDUNKNOWN);
+} END_TEST
+
 /* A separate list for the test ReferenceType. All its endpoints are Objects
  * with local numeric ids. Deleted entries leave a hole so outstanding indices
  * remain valid. Neither direction of a shadow edit is added to the node. */
@@ -3129,6 +3150,7 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ReferenceHooks_DuplicateKeepsReference);
     tcase_add_test(tc_referencehooks, ReferenceHooks_FailedAddKeepsExistingReference);
     tcase_add_test(tc_referencehooks, AddReferenceType_RemoteSupertype);
+    tcase_add_test(tc_referencehooks, DeleteNode_NoReferenceTypeId);
     tcase_add_test(tc_referencehooks, ShadowBrowse_NativeThenShadow);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);

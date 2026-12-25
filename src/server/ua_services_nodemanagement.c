@@ -2298,9 +2298,12 @@ removeIncomingReferences(UA_Server *server, UA_Session *session,
 
     for(size_t i = 0; i < head->referencesSize; ++i) {
         UA_NodeReferenceKind *rk = &head->references[i];
+        const UA_NodeId *refTypeId =
+            UA_NODESTORE_GETREFERENCETYPEID(server, rk->referenceTypeIndex);
+        if(!refTypeId)
+            continue; /* The nodestore ran out of memory */
         item.isForward = rk->isInverse;
-        item.referenceTypeId =
-            *UA_NODESTORE_GETREFERENCETYPEID(server, rk->referenceTypeIndex);
+        item.referenceTypeId = *refTypeId;
         UA_NodeReferenceKind_iterate(rk, removeIncomingReferencesCallback, &ctx);
     }
 }
