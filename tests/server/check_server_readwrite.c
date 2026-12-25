@@ -10,9 +10,11 @@
 #include <open62541/client.h>
 #include <open62541/client_config_default.h>
 #include <open62541/client_highlevel.h>
+#include <open62541/client_subscriptions.h>
 #include <open62541/server.h>
 #include <open62541/server_config_default.h>
 #include <open62541/types.h>
+#include <open62541/plugin/nodestore.h>
 #include <stdlib.h>
 #include <check.h>
 #include "testing_clock.h"
@@ -481,7 +483,126 @@ START_TEST(srv_addDeleteReference) {
     (void)res;
 } END_TEST
 
+/* === commitNode of the nodestore === */
+
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+static UA_NodeId commitNodeId;
+static UA_StatusCode commitResult;
+static size_t commits, notifications, onWrites;
+
+static UA_StatusCode
+testCommitNode(UA_Nodestore *ns, UA_Node *node) {
+    (void)ns;
+    if(!UA_NodeId_equal(&node->head.nodeId, &commitNodeId))
+        return UA_STATUSCODE_GOOD;
+    commits++;
+    return commitResult;
+}
+
+static void
+commitDataChange(UA_Server *s, UA_UInt32 monId, void *monContext, const UA_NodeId *nodeId,
+                 void *nodeContext, UA_UInt32 attributeId, const UA_DataValue *value) {
+    (void)s; (void)monId; (void)monContext; (void)nodeId; (void)nodeContext;
+    (void)attributeId; (void)value;
+    notifications++;
+}
+
+static void
+commitOnWrite(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
+              const UA_NodeId *nodeId, void *nodeContext, const UA_NumericRange *range,
+              const UA_DataValue *data) {
+    (void)s; (void)sessionId; (void)sessionContext; (void)nodeId; (void)nodeContext;
+    (void)range; (void)data;
+    ck_assert_uint_eq(commits, 1);
+    onWrites++;
+}
+
+static UA_StatusCode
+commitWrite(UA_Int32 v) {
+    UA_Variant var;
+    UA_Variant_setScalar(&var, &v, &UA_TYPES[UA_TYPES_INT32]);
+    commits = notifications = onWrites = 0;
+    UA_StatusCode res = UA_Server_writeValue(server, commitNodeId, var);
+    for(size_t i = 0; i < 3; i++) /* The notification is published later */
+        UA_Server_run_iterate(server, false);
+    return res;
+}
+
+/* The server saves a node once, before it announces the change, and returns the
+ * error of a failed save */
+START_TEST(srv_commitNode) {
+    /* No server thread: the test replaces a callback of the nodestore */
+    server = UA_Server_newForUnitTest();
+    ck_assert(server != NULL);
+    ck_assert_uint_eq(UA_Server_run_startup(server), UA_STATUSCODE_GOOD);
+    commitNodeId = UA_NODEID_STRING(1, "commit");
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Int32 v = 1;
+    UA_Variant_setScalar(&attr.value, &v, &UA_TYPES[UA_TYPES_INT32]);
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, commitNodeId, UA_NS0ID(OBJECTSFOLDER),
+                          UA_NS0ID(ORGANIZES), UA_QUALIFIEDNAME(1, "commit"),
+                          UA_NS0ID(BASEDATAVARIABLETYPE), attr, NULL, NULL),
+                      UA_STATUSCODE_GOOD);
+    UA_ValueSourceNotifications vn;
+    memset(&vn, 0, sizeof(vn));
+    vn.onWrite = commitOnWrite;
+    ck_assert_uint_eq(UA_Server_setVariableNode_internalValueSource(server, commitNodeId, NULL, &vn),
+                      UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateRequest req = UA_MonitoredItemCreateRequest_default(commitNodeId);
+    req.requestedParameters.samplingInterval = 0.0;
+    UA_MonitoredItemCreateResult mon =
+        UA_Server_createDataChangeMonitoredItem(server, UA_TIMESTAMPSTORETURN_NEITHER,
+                                                req, NULL, commitDataChange);
+    ck_assert_uint_eq(mon.statusCode, UA_STATUSCODE_GOOD);
+    UA_Server_run_iterate(server, false);
+
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ck_assert(ns->commitNode == NULL); /* edits in place */
+    ns->commitNode = testCommitNode;
+
+    commitResult = UA_STATUSCODE_GOOD;
+    ck_assert_uint_eq(commitWrite(2), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(commits, 1);
+    ck_assert_uint_eq(onWrites, 1);
+    ck_assert_uint_eq(notifications, 1);
+
+    commitResult = UA_STATUSCODE_BADOUTOFMEMORY;
+    ck_assert_uint_eq(commitWrite(3), UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(commits, 1);
+    ck_assert_uint_eq(onWrites, 0);
+    ck_assert_uint_eq(notifications, 0);
+
+    /* Another attribute, a node context, a node-level edit */
+    commits = 0;
+    ck_assert_uint_eq(UA_Server_writeWriteMask(server, commitNodeId, 7),
+                      UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(commits, 1);
+    ck_assert_uint_eq(UA_Server_setNodeContext(server, commitNodeId, &v),
+                      UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(commits, 2);
+    ck_assert_uint_eq(UA_Server_setVariableNodeDynamic(server, commitNodeId, true),
+                      UA_STATUSCODE_BADOUTOFMEMORY);
+    ck_assert_uint_eq(commits, 3);
+
+    /* A rejected write has nothing to save */
+    commits = 0;
+    ck_assert_uint_ne(UA_Server_writeAccessLevel(server, UA_NS0ID(OBJECTSFOLDER), 1),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(commits, 0);
+
+    ns->commitNode = NULL;
+    UA_Server_run_shutdown(server);
+    UA_Server_delete(server);
+} END_TEST
+#endif
+
 static Suite *testSuite_serverServices(void) {
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+    TCase *tc_commit = tcase_create("Srv_CommitNode");
+    tcase_add_test(tc_commit, srv_commitNode);
+#endif
+
     TCase *tc_read = tcase_create("Srv_Read");
     tcase_add_checked_fixture(tc_read, setup, teardown);
     tcase_add_test(tc_read, srv_readWriteNode);
@@ -532,6 +653,9 @@ static Suite *testSuite_serverServices(void) {
     suite_add_tcase(s, tc_svc);
     suite_add_tcase(s, tc_config);
     suite_add_tcase(s, tc_nodes);
+#ifdef UA_ENABLE_SUBSCRIPTIONS
+    suite_add_tcase(s, tc_commit);
+#endif
     return s;
 }
 

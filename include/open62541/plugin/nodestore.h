@@ -551,6 +551,25 @@ struct UA_Nodestore {
      * ``getNodeFromPtr``. */
     void (*releaseNode)(UA_Nodestore *ns, const UA_Node *node);
 
+    /* Optional. Save the changes made to a node from ``getEditNode`` or
+     * ``getEditNodeFromPtr`` and return whether that worked. A nodestore that
+     * does not edit its nodes in place can run out of memory here, for example,
+     * and releaseNode has no way to report it.
+     *
+     * - The server calls it once for every edited node, before the change is
+     *   announced (MonitoredItems, callbacks, history) and before releaseNode.
+     *   It returns the status to the caller of the operation.
+     * - A failed commit must leave the stored node unchanged.
+     * - The node remains valid until releaseNode, but later changes to it are
+     *   not saved. Application code can run between the two calls and edit the
+     *   same node again.
+     * - releaseNode without a commit discards the changes. The server gives up
+     *   an edit that way if it fails halfway.
+     *
+     * If commitNode is NULL, releaseNode saves the changes. */
+    UA_StatusCode (*commitNode)(UA_Nodestore *ns, UA_Node *node);
+#define UA_NODESTORE_COMMITNODE 1 /* the callback exists */
+
     /* Returns an editable copy of the same logical node (needs to be deleted
      * with the deleteNode function or inserted / replaced into the nodestore).
      * Runtime state such as MonitoredItem associations is not copied. A

@@ -1307,6 +1307,14 @@ UA_NODESTORE_GETFROMREF(UA_Server *server, UA_NodePointer target) {
 #define UA_NODESTORE_RELEASE(server, node)                              \
     server->config.nodestore->releaseNode(server->config.nodestore, node)
 
+/* Save the changes of an editable node. The node still has to be released.
+ * Without the commit, the changes can get lost. */
+static UA_INLINE UA_StatusCode
+UA_NODESTORE_COMMIT(UA_Server *server, UA_Node *node) {
+    UA_Nodestore *ns = server->config.nodestore;
+    return ns->commitNode ? ns->commitNode(ns, node) : UA_STATUSCODE_GOOD;
+}
+
 #define UA_NODESTORE_GETCOPY(server, nodeid, outnode)                      \
     server->config.nodestore->getNodeCopy(server->config.nodestore, nodeid, outnode)
 

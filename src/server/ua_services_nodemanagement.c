@@ -76,8 +76,9 @@ setNodeContext(UA_Server *server, UA_NodeId nodeId, void *nodeContext) {
     if(!node)
         return UA_STATUSCODE_BADNODEIDINVALID;
     node->head.context = nodeContext;
+    UA_StatusCode res = UA_NODESTORE_COMMIT(server, node);
     UA_NODESTORE_RELEASE(server, node);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 UA_StatusCode
@@ -1752,14 +1753,16 @@ setReferenceTypeSubtypes(UA_Server *server, const UA_ReferenceTypeNode *node) {
 
     /* Add the ReferenceTypeIndex of this node */
     const UA_ReferenceTypeSet *newRefSet = &node->subTypes;
-    for(size_t i = 0; i < parentsSize; i++) {
-        editNode(server, &server->adminSession, &parents[i].nodeId,
-                 0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
-                 addReferenceTypeSubtype, (void*)(uintptr_t)newRefSet);
+    for(size_t i = 0; i < parentsSize && res == UA_STATUSCODE_GOOD; i++) {
+        if(!UA_ExpandedNodeId_isLocal(&parents[i]))
+            continue; /* A supertype in another server has no node here */
+        res = editNode(server, &server->adminSession, &parents[i].nodeId,
+                       0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
+                       addReferenceTypeSubtype, (void*)(uintptr_t)newRefSet);
     }
 
     UA_Array_delete(parents, parentsSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -1776,6 +1779,8 @@ setVariableNodeDynamic(UA_Server *server, const UA_NodeId *nodeId,
         ((UA_VariableNode*)node)->isDynamic = isDynamic;
     else
         res = UA_STATUSCODE_BADINTERNALERROR;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NODESTORE_COMMIT(server, node);
     UA_NODESTORE_RELEASE(server, node);
     return res;
 }
@@ -2684,6 +2689,8 @@ editSingleReference(UA_Server *server, const UA_NodeId *nodeId, UA_Byte ri,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_StatusCode res = add ? UA_Node_addReference(node, ri, forward, target, nameHash) :
                              UA_Node_deleteReference(node, ri, forward, target);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NODESTORE_COMMIT(server, node);
     UA_NODESTORE_RELEASE(server, node);
     return res;
 }

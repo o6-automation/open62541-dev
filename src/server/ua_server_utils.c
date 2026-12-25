@@ -961,6 +961,8 @@ editNode(UA_Server *server, UA_Session *session, const UA_NodeId *nodeId,
     if(!node)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_StatusCode retval = callback(server, session, node, data);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = UA_NODESTORE_COMMIT(server, node);
     UA_NODESTORE_RELEASE(server, node);
     return retval;
 }
