@@ -25,7 +25,7 @@ isValidParentNode(UA_Server *server, UA_NodeId parentId) {
 
     if(parentNode) {
         parentNodeType =
-            getNodeType(server, &parentNode->head, ~(UA_UInt32)0,
+            getNodeType(server, &parentNode->head, UA_NODEATTRIBUTESMASK_ALL,
                         UA_REFERENCETYPESET_ALL, UA_BROWSEDIRECTION_BOTH);
         if(parentNodeType) {
             retval = UA_NodeId_equal(&parentNodeType->head.nodeId, &parentNodeTypeId);

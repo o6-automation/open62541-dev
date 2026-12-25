@@ -2448,6 +2448,85 @@ START_TEST(ShadowBrowse_NativeThenShadow) {
     UA_BrowseResult_clear(&page);
 } END_TEST
 
+static const UA_Node *(*innerGetNode)(UA_Nodestore *ns, const UA_NodeId *nodeId,
+                                      UA_UInt32 attributeMask,
+                                      UA_ReferenceTypeSet references,
+                                      UA_BrowseDirection referenceDirections);
+static size_t browseMaskCalls;
+
+static const UA_Node *
+maskGetNode(UA_Nodestore *ns, const UA_NodeId *nodeId, UA_UInt32 attributeMask,
+            UA_ReferenceTypeSet references, UA_BrowseDirection referenceDirections) {
+    if(attributeMask & UA_NODESTORE_MASK_BROWSE) {
+        ck_assert(UA_NodeId_equal(nodeId, &hooksSource));
+        browseMaskCalls++;
+    }
+    return innerGetNode(ns, nodeId, attributeMask, references, referenceDirections);
+}
+
+/* Only Browse sets the mask, for the browsed node, once per Browse, and only
+ * for a nodestore with browseReferences */
+START_TEST(ShadowBrowse_Mask) {
+    setupShadowReferences();
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    innerGetNode = ns->getNode;
+    ns->getNode = maskGetNode;
+    browseMaskCalls = 0;
+    UA_BrowseDescription bd = shadowQuery(hooksSource);
+    UA_BrowseResult page = UA_Server_browse(server, 3, &bd);
+    ck_assert_uint_eq(page.referencesSize, 3);
+    ck_assert_uint_eq(browseMaskCalls, 1);
+    nextShadowPage(&page); /* The references of the node are done */
+    ck_assert_uint_eq(page.referencesSize, 1);
+    ck_assert_uint_eq(browseMaskCalls, 1);
+    UA_BrowseResult_clear(&page);
+
+    UA_QualifiedName name = UA_QUALIFIEDNAME(0, "Server");
+    UA_BrowsePathResult path =
+        UA_Server_browseSimplifiedBrowsePath(server, UA_NS0ID(OBJECTSFOLDER), 1, &name);
+    ck_assert_uint_eq(path.statusCode, UA_STATUSCODE_GOOD);
+    UA_BrowsePathResult_clear(&path);
+    UA_NodeClass nc;
+    ck_assert_uint_eq(UA_Server_readNodeClass(server, hooksSource, &nc), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(browseMaskCalls, 1);
+
+    /* Neither does a request for all attributes contain the bit */
+    ck_assert_uint_eq(UA_NODEATTRIBUTESMASK_ALL & UA_NODESTORE_MASK_BROWSE, 0);
+
+    ns->browseReferences = NULL;
+    page = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(page.referencesSize, 2);
+    ck_assert_uint_eq(browseMaskCalls, 1);
+    UA_BrowseResult_clear(&page);
+    ns->getNode = innerGetNode;
+} END_TEST
+
+/* The references of the node fill the page exactly. There is another page only
+ * if the nodestore has more. */
+START_TEST(ShadowBrowse_ExactlyFullPage) {
+    setupShadowReferences();
+    UA_BrowseDescription bd = shadowQuery(hooksSource);
+    UA_BrowseResult page = UA_Server_browse(server, 2, &bd);
+    ck_assert_uint_eq(page.referencesSize, 2);
+    nextShadowPage(&page);
+    ck_assert_uint_eq(page.referencesSize, 2);
+    checkShadowTarget(&page, 0, UA_NS0ID_DATATYPESFOLDER);
+    checkShadowTarget(&page, 1, UA_NS0ID_VARIABLETYPESFOLDER);
+    ck_assert_uint_eq(page.continuationPoint.length, 0);
+    UA_BrowseResult_clear(&page);
+
+    /* Objects, Types and Views */
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NS0ID(ROOTFOLDER);
+    bd.referenceTypeId = UA_NS0ID(ORGANIZES);
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    page = UA_Server_browse(server, 3, &bd);
+    ck_assert_uint_eq(page.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(page.referencesSize, 3);
+    ck_assert_uint_eq(page.continuationPoint.length, 0);
+    UA_BrowseResult_clear(&page);
+} END_TEST
+
 /* browseAll (AddNodes, constructors) browses with maxReferences 0, unlimited.
  * For a node without references of its own the hook phase was deferred to a
  * BrowseNext that never comes, so every call left a continuation point and
@@ -2486,7 +2565,7 @@ START_TEST(ShadowBrowse_InterleavedContinuations) {
     ck_assert_uint_eq(first.referencesSize, 1);
     nextShadowPage(&first); /* Last native reference exactly fills the page */
     ck_assert_uint_eq(first.referencesSize, 1);
-    ck_assert_uint_eq(shadowBrowseCalls, 0);
+    ck_assert_uint_eq(shadowBrowseCalls, 1); /* Only to see if there are more */
     UA_BrowseDescription b = shadowQuery(hooksTarget);
     UA_BrowseResult second = UA_Server_browse(server, 1, &b);
     ck_assert_uint_eq(second.referencesSize, 1);
@@ -2537,9 +2616,7 @@ START_TEST(ShadowBrowse_DeleteAndRelease) {
     bd = shadowQuery(hooksSource);
     page = UA_Server_browse(server, 2, &bd);
     ck_assert_uint_eq(page.referencesSize, 2);
-    nextShadowPage(&page); /* All additional references were deleted */
-    ck_assert_uint_eq(page.referencesSize, 0);
-    ck_assert_uint_eq(page.continuationPoint.length, 0);
+    ck_assert_uint_eq(page.continuationPoint.length, 0); /* The others were deleted */
     UA_BrowseResult_clear(&page);
 } END_TEST
 
@@ -3125,6 +3202,8 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ReferenceHooks_DuplicateKeepsReference);
     tcase_add_test(tc_referencehooks, ReferenceHooks_FailedAddKeepsExistingReference);
     tcase_add_test(tc_referencehooks, ShadowBrowse_NativeThenShadow);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_Mask);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_ExactlyFullPage);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InterleavedContinuations);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteAndRelease);
     tcase_add_test(tc_referencehooks, ShadowBrowse_InvalidateBackendToken);

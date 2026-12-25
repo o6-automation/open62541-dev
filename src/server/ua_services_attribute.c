@@ -2029,7 +2029,8 @@ unsupportedAttributeWriteMask(UA_UInt32 attributeId) {
 
 #define GET_NODETYPE                                    \
     type = (const UA_VariableTypeNode*)                 \
-        getNodeType(server, &node->head, ~(UA_UInt32)0, \
+        getNodeType(server, &node->head,                \
+                    UA_NODEATTRIBUTESMASK_ALL,          \
                     UA_REFERENCETYPESET_NONE,           \
                     UA_BROWSEDIRECTION_INVALID);        \
     if(!type) {                                         \

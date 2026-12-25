@@ -497,21 +497,11 @@ typedef struct {
     UA_ReferenceDescription *descr;
 } RefResult;
 
+/* The array is allocated with the first reference. The nodestore can supply all
+ * of them in an array of its own. */
 static UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
-RefResult_init(RefResult *rr) {
-    memset(rr, 0, sizeof(RefResult));
-    rr->descr = (UA_ReferenceDescription*)
-        UA_Array_new(UA_REFTREE_INITIAL_SIZE, &UA_TYPES[UA_TYPES_REFERENCEDESCRIPTION]);
-    if(!rr->descr)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    rr->capacity = UA_REFTREE_INITIAL_SIZE;
-    rr->size = 0;
-    return UA_STATUSCODE_GOOD;
-}
-
-static UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
-RefResult_double(RefResult *rr) {
-    size_t newSize = rr->capacity * 2;
+RefResult_grow(RefResult *rr) {
+    size_t newSize = rr->capacity ? rr->capacity * 2 : UA_REFTREE_INITIAL_SIZE;
     UA_ReferenceDescription *rd = (UA_ReferenceDescription*)
         UA_realloc(rr->descr, newSize * sizeof(UA_ReferenceDescription));
     if(!rd)
@@ -524,7 +514,6 @@ RefResult_double(RefResult *rr) {
 
 static void
 RefResult_clear(RefResult *rr) {
-    UA_assert(rr->descr != NULL);
     for(size_t i = 0; i < rr->size; i++)
         UA_ReferenceDescription_clear(&rr->descr[i]);
     UA_free(rr->descr);
@@ -595,7 +584,7 @@ addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
     /* Ensure capacity is left */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(bc->rr.size >= bc->rr.capacity) {
-        res = RefResult_double(&bc->rr);
+        res = RefResult_grow(&bc->rr);
         if(res != UA_STATUSCODE_GOOD)
            return res;
     }
@@ -888,8 +877,9 @@ browseNodestore(struct BrowseContext *bc) {
     UA_UInt32 slots = (cp->maxReferences == 0) ?
         UA_UINT32_MAX - (UA_UInt32)rr->size :
         cp->maxReferences - (UA_UInt32)rr->size;
-    if(slots == 0)
-        return; /* Start the nodestore phase on the next page. */
+    UA_Boolean full = (slots == 0);
+    if(full)
+        slots = 1;
 
     UA_Nodestore *ns = bc->server->config.nodestore;
     UA_BrowseResult page;
@@ -897,6 +887,16 @@ browseNodestore(struct BrowseContext *bc) {
     ns->browseReferences(ns, &cp->browseDescription, &cp->relevantReferences,
                          bc->session->localeIdsSize, bc->session->localeIds,
                          &cp->nodestoreContinuationPoint, slots, &page);
+
+    /* The references of the node fill the page. Only find out if there are more,
+     * so that the client does not get an empty last page. The nodestore phase
+     * starts on the next page, which also reports an error. */
+    if(full) {
+        bc->done = (page.statusCode == UA_STATUSCODE_GOOD && page.referencesSize == 0 &&
+                    page.continuationPoint.length == 0);
+        goto cleanup;
+    }
+
     bc->status = page.statusCode;
     if(bc->status != UA_STATUSCODE_GOOD)
         goto cleanup;
@@ -939,7 +939,10 @@ browseNodestore(struct BrowseContext *bc) {
 static void
 browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *result) {
     ContinuationPoint *cp = bc->cp;
-    if(node) {
+    const UA_Nodestore *ns = bc->server->config.nodestore;
+    /* A node that was not fetched for Browse carries all references. Then the
+     * nodestore would supply some of them again. */
+    if(node && !ns->browseReferences) {
         browseResolvedNode(bc, node);
     } else {
         const UA_BrowseDescription *bd = &cp->browseDescription;
@@ -948,8 +951,10 @@ browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *resul
                                               UA_NODEATTRIBUTESMASK_NODEID, UA_REFERENCETYPESET_NONE,
                                               UA_BROWSEDIRECTION_INVALID);
         } else {
-            node = UA_NODESTORE_GET_SELECTIVE(bc->server, &bd->nodeId,
-                                              resultMask2AttributesMask(bd->resultMask),
+            UA_UInt32 mask = resultMask2AttributesMask(bd->resultMask);
+            if(ns->browseReferences)
+                mask |= UA_NODESTORE_MASK_BROWSE;
+            node = UA_NODESTORE_GET_SELECTIVE(bc->server, &bd->nodeId, mask,
                                               cp->relevantReferences, bd->browseDirection);
         }
         if(node) {
@@ -961,7 +966,7 @@ browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *resul
     }
 
     if(bc->status == UA_STATUSCODE_GOOD && cp->nodeReferencesDone) {
-        if(bc->server->config.nodestore->browseReferences)
+        if(ns->browseReferences)
             browseNodestore(bc);
         else
             bc->done = true;
@@ -1014,9 +1019,7 @@ Operation_BrowseWithContextAndNode(UA_Server *server, UA_Session *session,
     bc.status = UA_STATUSCODE_GOOD;
     bc.done = false;
     bc.activeCP = false;
-    result->statusCode = RefResult_init(&bc.rr);
-    if(result->statusCode != UA_STATUSCODE_GOOD)
-        return;
+    memset(&bc.rr, 0, sizeof(RefResult));
 
     browsePage(&bc, node, result);
     if(bc.status != UA_STATUSCODE_GOOD || bc.done) {
@@ -1229,9 +1232,7 @@ Operation_BrowseNext(UA_Server *server, UA_Session *session,
     bc.status = UA_STATUSCODE_GOOD;
     bc.done = false;
     bc.activeCP = true;
-    result->statusCode = RefResult_init(&bc.rr);
-    if(result->statusCode != UA_STATUSCODE_GOOD)
-        return;
+    memset(&bc.rr, 0, sizeof(RefResult));
 
     browsePage(&bc, NULL, result);
     if(bc.status != UA_STATUSCODE_GOOD || bc.done)

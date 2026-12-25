@@ -474,6 +474,13 @@ typedef union {
 
 typedef void (*UA_NodestoreVisitor)(void *visitorCtx, const UA_Node *node);
 
+/* Set in the attributeMask of getNode when the node is fetched for Browse and
+ * the nodestore has a browseReferences callback. The nodestore may leave out
+ * references which browseReferences supplies. The bit is outside of
+ * UA_NodeAttributesMask and can be ignored. The server requests all attributes
+ * with UA_NODEATTRIBUTESMASK_ALL, not with all bits set. */
+#define UA_NODESTORE_MASK_BROWSE 0x80000000u
+
 struct UA_Nodestore {
     /* Nodestore context and lifecycle */
     void (*free)(UA_Nodestore *ns);
@@ -614,6 +621,12 @@ struct UA_Nodestore {
      * to browse only the references stored on the node. The server returns
      * those references first across all pages. Supply only additional ones.
      *
+     * Browse gets the node with UA_NODESTORE_MASK_BROWSE in the attributeMask.
+     * A nodestore that composes nodes on demand can then leave out references
+     * and supply them here, page by page, instead of building the complete
+     * list for every page. All other users of getNode need the references they
+     * ask for on the node.
+     *
      * referenceTypes is the resolved set of requested types and subtypes.
      * Apply the BrowseDescription's direction, nodeClassMask and resultMask,
      * using the preferred locales in localeIds for display names.
@@ -622,7 +635,8 @@ struct UA_Nodestore {
      * availableSlots references. If more remain, result->continuationPoint
      * identifies the first unreturned match. Otherwise leave it empty.
      * The server calls only with positive availableSlots. When node references
-     * exactly fill a page, the first call is deferred until BrowseNext.
+     * exactly fill a page, a call with one slot only finds out if there are
+     * more. Its result is dropped and the enumeration starts with BrowseNext.
      *
      * Each browse has its own token, including interleaved browses of the
      * same node. Tokens must be self-contained so they can be discarded on
