@@ -398,27 +398,35 @@ checkMethodFinish(UA_Server *server, const UA_Node *node, const MethodDefinition
     return UA_STATUSCODE_GOOD;
 }
 
+/* Forget the arguments without freeing them */
+static void
+clearSignature(UA_Node *edit, UA_MethodCallback callback, UA_Boolean locked) {
+    UA_MethodNode *method = &edit->methodNode;
+    UA_free(method->inputArgumentTypes);
+    method->inputArgumentTypes = NULL;
+    method->inputArguments = method->outputArguments = NULL;
+    method->inputArgumentsSize = method->outputArgumentsSize = 0;
+    method->requiredInputArgumentsSize = 0;
+    method->method = callback;
+    if(locked)
+        edit->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+}
+
 static void
 restoreSignature(UA_Server *server, const UA_NodeId *nodeId, const UA_NodeId ids[2],
-                 SavedProperty saved[2], UA_MethodCallback callback, UA_Boolean locked) {
+                 SavedProperty saved[2], UA_MethodCallback callback, UA_Boolean locked,
+                 UA_Boolean constructed) {
     UA_Node *edit = UA_NODESTORE_GET_EDIT(server, nodeId);
     if(!edit)
         return;
     UA_MethodNode *method = &edit->methodNode;
-    if(edit->head.nodeClass == UA_NODECLASS_METHOD && !edit->head.constructed &&
-       method->inputArguments) {
+    if(edit->head.nodeClass == UA_NODECLASS_METHOD &&
+       edit->head.constructed == constructed && method->inputArguments) {
         restoreArgumentProperty(server, &ids[0], &saved[0], method->inputArguments,
                                 method->inputArgumentsSize);
         restoreArgumentProperty(server, &ids[1], &saved[1], method->outputArguments,
                                 method->outputArgumentsSize);
-        UA_free(method->inputArgumentTypes);
-        method->inputArgumentTypes = NULL;
-        method->inputArguments = method->outputArguments = NULL;
-        method->inputArgumentsSize = method->outputArgumentsSize = 0;
-        method->requiredInputArgumentsSize = 0;
-        method->method = callback;
-        if(locked)
-            edit->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+        clearSignature(edit, callback, locked);
         (void)UA_NODESTORE_COMMIT(server, edit); /* already undoing an error */
     }
     UA_NODESTORE_RELEASE(server, edit);
@@ -459,20 +467,25 @@ captureSignature(UA_Server *server, const UA_NodeId *nodeId,
     if(retval != UA_STATUSCODE_GOOD)
         goto cleanup;
 
-    /* Both properties are ready. Move the owned arrays and lock their sources. */
+    /* Both properties are ready. Save the Method first. If that fails, the
+     * arrays still belong to the properties and nothing was changed. */
     method->outputArguments = lists[1].args;
     method->outputArgumentsSize = lists[1].size;
-    for(size_t i = 0; i < 2; i++)
-        bindArgumentProperty(properties[i], &saved[i]);
     if(def) {
         method->method = def->callback;
         if(def->lock)
             method->head.lockMask |= UA_NODELOCK_CALLBACKS;
     }
-
-    /* The editable nodes own the arrays now, also if they cannot be saved */
-    moved = true;
     retval = UA_NODESTORE_COMMIT(server, edit);
+    if(retval != UA_STATUSCODE_GOOD) {
+        clearSignature(edit, callback, def && def->lock);
+        goto cleanup;
+    }
+
+    /* Move the owned arrays and lock their sources */
+    moved = true;
+    for(size_t i = 0; i < 2; i++)
+        bindArgumentProperty(properties[i], &saved[i]);
     for(size_t i = 0; i < 2 && retval == UA_STATUSCODE_GOOD; i++) {
         if(properties[i])
             retval = UA_NODESTORE_COMMIT(server, properties[i]);
@@ -491,7 +504,8 @@ captureSignature(UA_Server *server, const UA_NodeId *nodeId,
     if(retval == UA_STATUSCODE_GOOD && !constructed)
         retval = recursiveCallConstructors(server, nodeId, NULL);
     if(retval != UA_STATUSCODE_GOOD)
-        restoreSignature(server, nodeId, ids, saved, callback, def && def->lock);
+        restoreSignature(server, nodeId, ids, saved, callback, def && def->lock,
+                         constructed);
     for(size_t i = 0; i < 2; i++) {
         saved[i].value.value.data = NULL;
         saved[i].value.value.arrayLength = 0;

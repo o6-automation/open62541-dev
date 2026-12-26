@@ -707,6 +707,62 @@ START_TEST(finishBadArgumentStatus) {
     UA_NodeId_clear(&req.methodId);
 } END_TEST
 
+static UA_NodeId failCommitId;
+
+static UA_StatusCode
+failCommit(UA_Nodestore *ns, UA_Node *node) {
+    return UA_NodeId_equal(&node->head.nodeId, &failCommitId) ?
+        UA_STATUSCODE_BADOUTOFMEMORY : UA_STATUSCODE_GOOD;
+}
+
+/* The Method or one of its properties cannot be saved: nothing changes, and
+ * finish can be repeated */
+START_TEST(finishFailedSave) {
+    UA_CallMethodRequest req = {0};
+    req.objectId = testObjectId;
+    req.methodId = beginMethod();
+    UA_Argument arg = {0};
+    arg.dataType = UA_NS0ID(UINT32);
+    arg.valueRank = UA_VALUERANK_SCALAR;
+    UA_NodeId ids[3] = {req.methodId, addArgumentArray(req.methodId, "InputArguments", &arg),
+                        addArgumentArray(req.methodId, "OutputArguments", &arg)};
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    failCommitId = ids[_i];
+    ns->commitNode = failCommit;
+    ck_assert_uint_eq(UA_Server_addMethodNode_finish(server, req.methodId, testMethodCallback,
+                                                     0, NULL, 0, NULL),
+                      UA_STATUSCODE_BADOUTOFMEMORY);
+    ns->commitNode = NULL;
+
+    UA_MethodCallback callback;
+    ck_assert_uint_eq(UA_Server_getMethodNodeCallback(server, req.methodId, &callback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert(callback == NULL);
+    for(size_t i = 0; i < 3; i++) {
+        UA_NodeLockMask locks;
+        ck_assert_uint_eq(UA_Server_getNodeLocks(server, ids[i], &locks), UA_STATUSCODE_GOOD);
+        ck_assert(!(locks & UA_NODELOCK_CALLBACKS));
+        if(i == 0)
+            continue;
+        UA_Variant value;
+        ck_assert_uint_eq(UA_Server_readValue(server, ids[i], &value), UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(value.arrayLength, 1);
+        ck_assert(value.type == &UA_TYPES[UA_TYPES_ARGUMENT]);
+        UA_Variant_clear(&value);
+    }
+
+    ck_assert_uint_eq(UA_Server_addMethodNode_finish(server, req.methodId, testMethodCallback,
+                                                     0, NULL, 0, NULL), UA_STATUSCODE_GOOD);
+    UA_UInt32 number = 42;
+    UA_Variant v;
+    UA_Variant_setScalar(&v, &number, &UA_TYPES[UA_TYPES_UINT32]);
+    req.inputArguments = &v;
+    req.inputArgumentsSize = 1;
+    checkProjectedCall(&req, UA_STATUSCODE_GOOD, 1);
+    for(size_t i = 0; i < 3; i++)
+        UA_NodeId_clear(&ids[i]);
+} END_TEST
+
 START_TEST(Call_lockedOutputLeavesInputsUntouched) {
     UA_NodeId methodId = beginMethod();
     UA_NodeId inputId = addArgumentArray(methodId, "InputArguments", NULL);
@@ -1428,6 +1484,7 @@ testSuite(void) {
     tcase_add_test(tc, Call_outputArgumentsValueSourceLocked);
     tcase_add_test(tc, Call_scalarArgumentProperties);
     tcase_add_test(tc, Check_methodOutputArgumentCount);
+    tcase_add_loop_test(tc, finishFailedSave, 0, 3);
     tcase_add_test(tc, Call_method_exceedsMaxArgs_rejected);
     tcase_add_test(tc, Call_methodNode_wrongNodeClass_rejected);
     suite_add_tcase(s, tc);
