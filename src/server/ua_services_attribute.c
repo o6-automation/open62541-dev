@@ -1652,15 +1652,15 @@ writeArrayDimensionsAttribute(UA_Server *server,
         }
     }
 
-    /* Ok, apply */
-    UA_UInt32 *oldArrayDimensions = node->arrayDimensions;
-    size_t oldArrayDimensionsSize = node->arrayDimensionsSize;
+    /* Ok, apply. Keep the old dimensions if the new ones cannot be copied. */
+    UA_UInt32 *newArrayDimensions = NULL;
     retval = UA_Array_copy(arrayDimensions, arrayDimensionsSize,
-                           (void**)&node->arrayDimensions,
-                           &UA_TYPES[UA_TYPES_UINT32]);
+                           (void**)&newArrayDimensions, &UA_TYPES[UA_TYPES_UINT32]);
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
-    UA_Array_delete(oldArrayDimensions, oldArrayDimensionsSize, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Array_delete(node->arrayDimensions, node->arrayDimensionsSize,
+                    &UA_TYPES[UA_TYPES_UINT32]);
+    node->arrayDimensions = newArrayDimensions;
     node->arrayDimensionsSize = arrayDimensionsSize;
     return UA_STATUSCODE_GOOD;
 }
