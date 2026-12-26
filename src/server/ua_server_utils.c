@@ -937,7 +937,7 @@ editNode(UA_Server *server, const UA_NodeId *nodeId,
         UA_NODESTORE_GET_EDIT_SELECTIVE(server, nodeId, attributeMask,
                                         references, referenceDirections);
     if(!node)
-        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+        return UA_NODESTORE_GETERROR(server, nodeId);
     UA_StatusCode retval = callback(node, data);
     UA_NODESTORE_RELEASE(server, node);
     return retval;

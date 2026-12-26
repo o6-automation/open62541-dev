@@ -40,6 +40,7 @@ argumentIndex(const UA_QualifiedName *name) {
  * the signature as internal metadata after checking execution rights. */
 struct ArgumentProperties {
     UA_Server *server;
+    UA_StatusCode status;
     UA_Boolean forFinish;
     const UA_Node *method;
     const UA_Node *nodes[2];
@@ -54,8 +55,10 @@ collectArgumentProperty(void *context, UA_ReferenceTarget *target) {
         UA_NODEATTRIBUTESMASK_BROWSENAME | UA_NODEATTRIBUTESMASK_VALUE;
     const UA_Node *node = UA_NODESTORE_GETFROMREF_SELECTIVE(ctx->server, target->targetId,
         attrs, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
-    if(!node)
-        return NULL;
+    if(!node) {
+        ctx->status = UA_NODESTORE_GETTARGETERROR(ctx->server, target->targetId);
+        return (ctx->status == UA_STATUSCODE_GOOD) ? NULL : ctx;
+    }
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
         size_t i = argumentIndex(&node->head.browseName);
         /* Finish scans all references, taking the last match as before.
@@ -71,6 +74,13 @@ collectArgumentProperty(void *context, UA_ReferenceTarget *target) {
     return NULL;
 }
 
+/* The lookup of a Method for a Call returned NULL */
+static UA_StatusCode
+getMethodError(UA_Server *server, const UA_NodeId *methodId) {
+    UA_StatusCode res = UA_NODESTORE_GETERROR(server, methodId);
+    return (res != UA_STATUSCODE_BADNODEIDUNKNOWN) ? res : UA_STATUSCODE_BADMETHODINVALID;
+}
+
 static UA_StatusCode
 findArgumentProperties(struct ArgumentProperties *ctx, const UA_NodeId *methodId) {
     UA_ReferenceTypeSet refs = UA_REFTYPESET(UA_REFERENCETYPEINDEX_HASPROPERTY);
@@ -79,13 +89,16 @@ findArgumentProperties(struct ArgumentProperties *ctx, const UA_NodeId *methodId
         UA_NODEATTRIBUTESMASK_NODEID | UA_NODEATTRIBUTESMASK_NODECLASS,
         ctx->forFinish ? refs : UA_REFERENCETYPESET_ALL, UA_BROWSEDIRECTION_FORWARD);
     if(!ctx->method)
-        return ctx->forFinish ? UA_STATUSCODE_BADNODEIDUNKNOWN : UA_STATUSCODE_BADMETHODINVALID;
+        return ctx->forFinish ? UA_NODESTORE_GETERROR(ctx->server, methodId) :
+            getMethodError(ctx->server, methodId);
     if(ctx->forFinish && !canBrowseNode(ctx->server, ctx->method))
         return UA_STATUSCODE_BADUSERACCESSDENIED;
     if(ctx->method->head.nodeClass != UA_NODECLASS_METHOD)
         return UA_STATUSCODE_BADNODECLASSINVALID;
-    return iterateReferences(ctx->server, &ctx->method->head, &refs, UA_BROWSEDIRECTION_FORWARD,
-                             NULL, collectArgumentProperty, ctx);
+    UA_StatusCode res =
+        iterateReferences(ctx->server, &ctx->method->head, &refs, UA_BROWSEDIRECTION_FORWARD,
+                          NULL, collectArgumentProperty, ctx);
+    return (res != UA_STATUSCODE_GOOD) ? res : ctx->status;
 }
 
 static void
@@ -121,6 +134,7 @@ getArgumentList(const UA_DataValue *dv, UA_StatusCode malformed, ArgumentList *l
 
 struct OptionalInputs {
     UA_Server *server;
+    UA_StatusCode status;
     ArgumentList input;
     UA_Boolean optional[UA_MAX_METHOD_ARGUMENTS];
 };
@@ -135,8 +149,10 @@ markOptionalInputs(void *context, UA_ReferenceTarget *target) {
         ctx->server, target->targetId,
         UA_NODEATTRIBUTESMASK_NODECLASS | UA_NODEATTRIBUTESMASK_BROWSENAME,
         UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
-    if(!node)
-        return NULL;
+    if(!node) {
+        ctx->status = UA_NODESTORE_GETTARGETERROR(ctx->server, target->targetId);
+        return (ctx->status == UA_STATUSCODE_GOOD) ? NULL : ctx;
+    }
     if(node->head.nodeClass == UA_NODECLASS_VARIABLE) {
         for(size_t i = 0; i < ctx->input.size; ++i) {
             if(UA_String_equal(&ctx->input.args[i].name, &node->head.browseName.name))
@@ -159,9 +175,11 @@ resolveInputs(UA_Server *server, const UA_NodeHead *head, ArgumentList input,
     UA_ReferenceTypeSet refs;
     if(supplied < required &&
        referenceTypeIndices(server, &optional, &refs, true) == UA_STATUSCODE_GOOD) {
-        struct OptionalInputs ctx = {server, input, {false}};
+        struct OptionalInputs ctx = {server, UA_STATUSCODE_GOOD, input, {false}};
         UA_StatusCode res = iterateReferences(server, head, &refs, UA_BROWSEDIRECTION_FORWARD,
                                               NULL, markOptionalInputs, &ctx);
+        if(res == UA_STATUSCODE_GOOD)
+            res = ctx.status;
         if(res != UA_STATUSCODE_GOOD)
             return res;
         while(required && ctx.optional[required - 1])
@@ -497,7 +515,7 @@ addMethodNodeEx_finish(UA_Server *server, UA_NodeId nodeId,
 
     /* Keep the IDs across constructors, which may edit the Method or its
      * children. Release the read handles before acquiring editable nodes. */
-    struct ArgumentProperties props = {server, true, NULL, {NULL, NULL}};
+    struct ArgumentProperties props = {server, UA_STATUSCODE_GOOD, true, NULL, {NULL, NULL}};
     UA_NodeId ids[2] = {UA_NODEID_NULL, UA_NODEID_NULL};
     SavedProperty saved[2];
     memset(saved, 0, sizeof(saved));
@@ -574,7 +592,7 @@ readArgumentProperty(UA_Server *server, const UA_Node *property,
 static UA_StatusCode
 copyPropertySignature(UA_Server *server, const UA_NodeId *declarationId,
                       const UA_NodeId *instanceId) {
-    struct ArgumentProperties props = {server, false, NULL, {NULL, NULL}};
+    struct ArgumentProperties props = {server, UA_STATUSCODE_GOOD, false, NULL, {NULL, NULL}};
     UA_DataValue values[2];
     memset(values, 0, sizeof(values));
     ArgumentList lists[2] = {{0}};
@@ -835,7 +853,7 @@ static UA_StatusCode
 preparePropertyArguments(UA_Server *server, const UA_NodeId *methodId,
                          size_t argsSize, const UA_Variant **args, UA_Variant *adjusted,
                          UA_CallMethodResult *result, size_t *outputSize) {
-    struct ArgumentProperties props = {server, false, NULL, {NULL, NULL}};
+    struct ArgumentProperties props = {server, UA_STATUSCODE_GOOD, false, NULL, {NULL, NULL}};
     UA_DataValue value;
     UA_DataValue_init(&value);
     UA_StatusCode res = findArgumentProperties(&props, methodId);
@@ -1032,7 +1050,7 @@ Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
                                    UA_REFERENCETYPESET_NONE,
                                    UA_BROWSEDIRECTION_INVALID);
     if(!method) {
-        result->statusCode = UA_STATUSCODE_BADMETHODINVALID;
+        result->statusCode = getMethodError(server, &request->methodId);
         return true;
     }
 
@@ -1043,7 +1061,7 @@ Operation_CallMethod(UA_Server *server, const UA_CallMethodRequest *request,
                                    UA_REFERENCETYPESET_ALL,
                                    UA_BROWSEDIRECTION_FORWARD);
     if(!object) {
-        result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        result->statusCode = UA_NODESTORE_GETERROR(server, &request->objectId);
         UA_NODESTORE_RELEASE(server, method);
         return true;
     }

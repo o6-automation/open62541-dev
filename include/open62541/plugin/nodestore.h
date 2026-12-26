@@ -545,6 +545,15 @@ struct UA_Nodestore {
                                       UA_ReferenceTypeSet references,
                                       UA_BrowseDirection referenceDirections);
 
+    /* Optional. Why did the last lookup (getNode, getEditNode and their
+     * FromPtr versions) return NULL? The server asks directly afterwards, with
+     * the same NodeId. BADNODEIDUNKNOWN: there is no such node. Any other bad
+     * status, such as BADOUTOFMEMORY: the node could not be loaded. The services
+     * then report the error, instead of leaving out the node or calling it
+     * unknown. If getNodeError is NULL, a missing node does not exist. */
+    UA_StatusCode (*getNodeError)(UA_Nodestore *ns, const UA_NodeId *nodeId);
+#define UA_NODESTORE_GETNODEERROR 1 /* the callback exists */
+
     /* _getEditNode returns a pointer to a mutable version of the node. A
      * plugin implementation that keeps all nodes in RAM can return the same
      * pointer from _getNode and _getEditNode. The differences are more

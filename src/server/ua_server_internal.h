@@ -1557,6 +1557,24 @@ UA_NODESTORE_GETFROMREF(UA_Server *server, UA_NodePointer target) {
     server->config.nodestore->getNodeFromPtr(server->config.nodestore,             \
                                              target, attrMask, refs, refDirs)
 
+/* Why did the lookup of a node return NULL? */
+static UA_INLINE UA_StatusCode
+UA_NODESTORE_GETERROR(UA_Server *server, const UA_NodeId *nodeId) {
+    UA_Nodestore *ns = server->config.nodestore;
+    UA_StatusCode res = ns->getNodeError ?
+        ns->getNodeError(ns, nodeId) : UA_STATUSCODE_BADNODEIDUNKNOWN;
+    return (res != UA_STATUSCODE_GOOD) ? res : UA_STATUSCODE_BADNODEIDUNKNOWN;
+}
+
+/* The same for a target that is left out if it does not exist. Returns GOOD in
+ * that case. */
+static UA_INLINE UA_StatusCode
+UA_NODESTORE_GETTARGETERROR(UA_Server *server, UA_NodePointer target) {
+    UA_NodeId id = UA_NodePointer_toNodeId(target);
+    UA_StatusCode res = UA_NODESTORE_GETERROR(server, &id);
+    return (res != UA_STATUSCODE_BADNODEIDUNKNOWN) ? res : UA_STATUSCODE_GOOD;
+}
+
 #define UA_NODESTORE_RELEASE(server, node)                              \
     server->config.nodestore->releaseNode(server->config.nodestore, node)
 

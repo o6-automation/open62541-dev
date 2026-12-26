@@ -520,8 +520,10 @@ browseRecursiveCallback(void *context, UA_ReferenceTarget *t) {
                                           UA_NODEATTRIBUTESMASK_NODEID |
                                           UA_NODEATTRIBUTESMASK_NODECLASS,
                                           brc->refTypes, brc->browseDirection);
-    if(!node)
-        return NULL;
+    if(!node) {
+        brc->status = UA_NODESTORE_GETTARGETERROR(brc->server, t->targetId);
+        return (brc->status == UA_STATUSCODE_GOOD) ? NULL : (void*)0x01;
+    }
 
     if(brc->checkAccess && !canBrowseNode(brc->server, node)) {
         UA_NODESTORE_RELEASE(brc->server, node);
@@ -835,8 +837,13 @@ browseReferenceTargetCallback(void *context, UA_ReferenceTarget *t) {
     const UA_Node *target = NULL;
     if(UA_NodePointer_isLocal(t->targetId)) {
         target = getBrowseTarget(bc, t->targetId);
-        if(!target)
-            return NULL;
+        if(!target) {
+            bc->status = UA_NODESTORE_GETTARGETERROR(bc->server, t->targetId);
+            if(bc->status == UA_STATUSCODE_GOOD)
+                return NULL;
+            UA_NodePointer_init(&cp->lastTarget); /* borrowed from the node */
+            return (void*)0x01;
+        }
         if(!matchClassMask(target, cp->browseDescription.nodeClassMask)) {
             UA_NODESTORE_RELEASE(bc->server, target);
             return NULL;
@@ -1063,7 +1070,7 @@ browsePage(struct BrowseContext *bc, const UA_Node *node, UA_BrowseResult *resul
             browseResolvedNode(bc, node);
             UA_NODESTORE_RELEASE(bc->server, node);
         } else {
-            bc->status = UA_STATUSCODE_BADNODEIDUNKNOWN;
+            bc->status = UA_NODESTORE_GETERROR(bc->server, &bd->nodeId);
         }
     }
 
@@ -1477,8 +1484,13 @@ walkBrowsePathElement(UA_Server *server,
                 elem->isInverse ? UA_BROWSEDIRECTION_INVERSE :
                                   UA_BROWSEDIRECTION_FORWARD);
         }
-        if(!node)
+        if(!node) {
+            res = UA_NODESTORE_GETERROR(server, &current->targets[i].nodeId);
+            if(res != UA_STATUSCODE_BADNODEIDUNKNOWN)
+                return res;
+            res = UA_STATUSCODE_GOOD;
             continue;
+        }
 
         /* Check intermediate nodes as well as the final target. */
         if(!canBrowseNode(server, node)) {
@@ -1551,7 +1563,7 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
                                        UA_REFERENCETYPESET_NONE,
                                        UA_BROWSEDIRECTION_INVALID);
         if(!node) {
-            result->statusCode = UA_STATUSCODE_BADNODEIDUNKNOWN;
+            result->statusCode = UA_NODESTORE_GETERROR(server, &path->startingNode);
             return;
         }
         UA_NODESTORE_RELEASE(server, node);
@@ -1627,8 +1639,13 @@ Operation_TranslateBrowsePathToNodeIdsWithNode(
                                        UA_NODEATTRIBUTESMASK_BROWSENAME,
                                        UA_REFERENCETYPESET_NONE,
                                        UA_BROWSEDIRECTION_INVALID);
-        if(!node)
-            continue;
+        if(!node) {
+            UA_StatusCode res = UA_NODESTORE_GETERROR(server, &next->targets[k].nodeId);
+            if(res == UA_STATUSCODE_BADNODEIDUNKNOWN)
+                continue;
+            result->statusCode = res;
+            goto cleanup;
+        }
 
         if(!canBrowseNode(server, node)) {
             UA_NODESTORE_RELEASE(server, node);

@@ -1030,7 +1030,7 @@ Operation_Read(UA_Server *server, UA_TimestampsToReturn ttr,
                                    UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
     if(!node) {
         dv->hasStatus = true;
-        dv->status = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        dv->status = UA_NODESTORE_GETERROR(server, &rvi->nodeId);
         return true;
     }
 
@@ -2472,7 +2472,7 @@ Operation_Write(UA_Server *server, const UA_WriteValue *wv, UA_StatusCode *resul
     UA_Node *node = UA_NODESTORE_GET_EDIT_SELECTIVE(server, &wv->nodeId, ~(UA_UInt32)0,
                                                     refs, direction);
     if(!node) {
-        *result = UA_STATUSCODE_BADNODEIDUNKNOWN;
+        *result = UA_NODESTORE_GETERROR(server, &wv->nodeId);
         return true;
     }
 

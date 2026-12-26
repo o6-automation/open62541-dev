@@ -1213,6 +1213,183 @@ START_TEST(BrowseSimplifiedBrowsePath_tooLong_returnsInternalError) {
     UA_Server_delete(server);
 } END_TEST
 
+/* A nodestore that cannot load an existing node, for example without memory */
+static const UA_Node * (*origGetNode)(UA_Nodestore *, const UA_NodeId *, UA_UInt32,
+                                      UA_ReferenceTypeSet, UA_BrowseDirection);
+static const UA_Node * (*origGetNodeFromPtr)(UA_Nodestore *, UA_NodePointer, UA_UInt32,
+                                             UA_ReferenceTypeSet, UA_BrowseDirection);
+static UA_NodeId unloadable;
+
+static const UA_Node *
+failingGetNode(UA_Nodestore *ns, const UA_NodeId *id, UA_UInt32 attrs,
+               UA_ReferenceTypeSet refs, UA_BrowseDirection dir) {
+    return UA_NodeId_equal(id, &unloadable) ? NULL : origGetNode(ns, id, attrs, refs, dir);
+}
+
+static const UA_Node *
+failingGetNodeFromPtr(UA_Nodestore *ns, UA_NodePointer ptr, UA_UInt32 attrs,
+                      UA_ReferenceTypeSet refs, UA_BrowseDirection dir) {
+    UA_NodeId id = UA_NodePointer_toNodeId(ptr);
+    return UA_NodeId_equal(&id, &unloadable) ?
+        NULL : origGetNodeFromPtr(ns, ptr, attrs, refs, dir);
+}
+
+static UA_StatusCode
+unloadableError(UA_Nodestore *ns, const UA_NodeId *id) {
+    return UA_NodeId_equal(id, &unloadable) ?
+        UA_STATUSCODE_BADOUTOFMEMORY : UA_STATUSCODE_BADNODEIDUNKNOWN;
+}
+
+/* The error comes in the middle of a page, behind a target with a NodeId on the
+ * heap */
+START_TEST(View_UnloadableNode_keepsReferences) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert(server != NULL);
+    UA_NodeId folder = UA_NODEID_STRING(1, "folder");
+    UA_ObjectAttributes attr = UA_ObjectAttributes_default;
+    char *names[4] = {"folder", "child 1", "child 2", "child 3"};
+    for(size_t i = 0; i < 4; i++) {
+        ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_STRING(1, names[i]),
+                              i ? folder : UA_NS0ID(OBJECTSFOLDER), UA_NS0ID(ORGANIZES),
+                              UA_QUALIFIEDNAME(1, names[i]), UA_NS0ID(FOLDERTYPE), attr,
+                              NULL, NULL), UA_STATUSCODE_GOOD);
+    }
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    origGetNode = ns->getNode;
+    origGetNodeFromPtr = ns->getNodeFromPtr;
+    ns->getNode = failingGetNode;
+    ns->getNodeFromPtr = failingGetNodeFromPtr;
+    ns->getNodeError = unloadableError;
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = folder;
+    bd.referenceTypeId = UA_NS0ID(ORGANIZES);
+    for(size_t i = 1; i < 4; i++) {
+        unloadable = UA_NODEID_STRING(1, names[i]);
+        UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+        ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_BADOUTOFMEMORY);
+        ck_assert_uint_eq(br.referencesSize, 0);
+        UA_BrowseResult_clear(&br);
+    }
+    /* The second page. The order of the children is up to the nodestore. */
+    size_t failed = 0;
+    for(size_t i = 1; i < 4; i++) {
+        unloadable = UA_NODEID_NULL;
+        UA_BrowseResult br = UA_Server_browse(server, 1, &bd);
+        ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(br.referencesSize, 1);
+        unloadable = UA_NODEID_STRING(1, names[i]);
+        UA_ByteString cp = br.continuationPoint;
+        UA_ByteString_init(&br.continuationPoint);
+        UA_BrowseResult_clear(&br);
+        for(size_t k = 0; k < 2 && cp.length > 0; k++) {
+            br = UA_Server_browseNext(server, false, &cp);
+            failed += br.statusCode == UA_STATUSCODE_BADOUTOFMEMORY;
+            UA_ByteString_clear(&cp);
+            if(br.statusCode == UA_STATUSCODE_GOOD)
+                cp = br.continuationPoint;
+            UA_ByteString_init(&br.continuationPoint);
+            UA_BrowseResult_clear(&br);
+        }
+        UA_ByteString_clear(&cp);
+    }
+    ck_assert_uint_ge(failed, 2);
+
+    unloadable = UA_NODEID_NULL;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(br.referencesSize, 3);
+    UA_BrowseResult_clear(&br);
+    ns->getNode = origGetNode;
+    ns->getNodeFromPtr = origGetNodeFromPtr;
+    ns->getNodeError = NULL;
+    UA_Server_delete(server);
+} END_TEST
+
+START_TEST(View_UnloadableNode_isReported) {
+    UA_Server *server = UA_Server_newForUnitTest();
+    ck_assert(server != NULL);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    origGetNode = ns->getNode;
+    origGetNodeFromPtr = ns->getNodeFromPtr;
+    unloadable = UA_NS0ID(SERVER);
+    ns->getNode = failingGetNode;
+    ns->getNodeFromPtr = failingGetNodeFromPtr;
+
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = UA_NS0ID(OBJECTSFOLDER);
+    bd.resultMask = UA_BROWSERESULTMASK_ALL;
+    bd.referenceTypeId = UA_NS0ID(HIERARCHICALREFERENCES);
+    bd.includeSubtypes = true;
+    bd.browseDirection = UA_BROWSEDIRECTION_FORWARD;
+    UA_QualifiedName path[2] = {UA_QUALIFIEDNAME(0, "Server"),
+                                UA_QUALIFIEDNAME(0, "ServerStatus")};
+
+    /* Without the callback the node counts as missing. With it, the services
+     * return the error. */
+    for(int i = 0; i < 2; i++) {
+        UA_StatusCode expected = i ? UA_STATUSCODE_BADOUTOFMEMORY : UA_STATUSCODE_GOOD;
+        ns->getNodeError = i ? unloadableError : NULL;
+
+        UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+        ck_assert_uint_eq(br.statusCode, expected);
+        UA_BrowseResult_clear(&br);
+
+        size_t size = 0;
+        UA_ExpandedNodeId *ids = NULL;
+        ck_assert_uint_eq(UA_Server_browseRecursive(server, &bd, &size, &ids), expected);
+        UA_Array_delete(ids, size, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
+
+        for(size_t len = 1; len <= 2; len++) {
+            UA_BrowsePathResult bpr =
+                UA_Server_browseSimplifiedBrowsePath(server, bd.nodeId, len, path);
+            ck_assert_uint_eq(bpr.statusCode, i ? expected : UA_STATUSCODE_BADNOMATCH);
+            UA_BrowsePathResult_clear(&bpr);
+        }
+
+        UA_BrowseDescription self = bd;
+        self.nodeId = unloadable;
+        br = UA_Server_browse(server, 0, &self);
+        ck_assert_uint_eq(br.statusCode, i ? expected : UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_BrowseResult_clear(&br);
+
+        UA_QualifiedName child = UA_QUALIFIEDNAME(0, "ServerStatus");
+        UA_BrowsePathResult own =
+            UA_Server_browseSimplifiedBrowsePath(server, unloadable, 1, &child);
+        ck_assert_uint_eq(own.statusCode, i ? expected : UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_BrowsePathResult_clear(&own);
+
+        UA_CallMethodRequest req;
+        UA_CallMethodRequest_init(&req);
+        req.objectId = unloadable;
+        req.methodId = UA_NS0ID(SERVER_GETMONITOREDITEMS);
+        UA_CallMethodResult cmr = UA_Server_call(server, &req);
+        ck_assert_uint_eq(cmr.statusCode, i ? expected : UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_CallMethodResult_clear(&cmr);
+        req.methodId = unloadable;
+        cmr = UA_Server_call(server, &req);
+        ck_assert_uint_eq(cmr.statusCode, i ? expected : UA_STATUSCODE_BADMETHODINVALID);
+        UA_CallMethodResult_clear(&cmr);
+
+        UA_NodeClass nc;
+        ck_assert_uint_eq(UA_Server_readNodeClass(server, unloadable, &nc),
+                          i ? expected : UA_STATUSCODE_BADNODEIDUNKNOWN);
+
+        /* A node that does not exist */
+        self.nodeId = UA_NODEID_NUMERIC(1, 99999);
+        br = UA_Server_browse(server, 0, &self);
+        ck_assert_uint_eq(br.statusCode, UA_STATUSCODE_BADNODEIDUNKNOWN);
+        UA_BrowseResult_clear(&br);
+    }
+
+    ns->getNode = origGetNode;
+    ns->getNodeFromPtr = origGetNodeFromPtr;
+    ns->getNodeError = NULL;
+    UA_Server_delete(server);
+} END_TEST
+
 static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
     Suite *s = suite_create("Service_TranslateBrowsePathsToNodeIds");
     TCase *tc_browse = tcase_create("Browse Service");
@@ -1236,6 +1413,8 @@ static Suite *testSuite_Service_TranslateBrowsePathsToNodeIds(void) {
      * translateBrowsePath, and the public UA_Server_browseNext wrapper. */
     TCase *tc_view_edge = tcase_create("View edge cases");
     tcase_add_test(tc_view_edge, View_BrowseUnknownNode_returnsError);
+    tcase_add_test(tc_view_edge, View_UnloadableNode_isReported);
+    tcase_add_test(tc_view_edge, View_UnloadableNode_keepsReferences);
     tcase_add_test(tc_view_edge, View_BrowseNextUnknownContinuationPoint);
     tcase_add_test(tc_view_edge, View_BrowseRecursive_emptyStartNode);
     tcase_add_test(tc_view_edge, View_BrowseRecursive_invalidNode);
