@@ -12,12 +12,18 @@
 
 #if defined(UA_ARCHITECTURE_ZEPHYR)
 
+#include <zephyr/kernel.h>
+
 /* Configuration parameters */
-#define TCP_MANAGERPARAMS 2
+#define TCP_MANAGERPARAMS 3
+#define TCP_MANAGERPARAMINDEX_SENDTIMEOUT 2
+#define TCP_DEFAULT_SENDTIMEOUT 10000 /* ms */
+#define TCP_NOBUFSINTERVAL 10 /* ms */
 
 static UA_KeyValueRestriction tcpManagerParams[TCP_MANAGERPARAMS] = {
     {{0, UA_STRING_STATIC("recv-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
-    {{0, UA_STRING_STATIC("send-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
+    {{0, UA_STRING_STATIC("send-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
+    {{0, UA_STRING_STATIC("send-timeout")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
 };
 
 #define TCP_PARAMETERSSIZE 5
@@ -348,7 +354,7 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
     UA_fd newsockfd = UA_accept(conn->rfd.fd, (struct sockaddr*)&remote, &remote_size);
     if(newsockfd == UA_INVALID_FD) {
         /* Temporary error -- retry */
-        if(UA_ERRNO == UA_INTERRUPTED)
+        if(UA_IS_TEMPORARY_ACCEPT_ERROR(UA_ERRNO))
             return;
 
         /* Close the listen socket */
@@ -377,7 +383,10 @@ TCP_listenSocketCallback(UA_ConnectionManager *cm, TCP_FD *conn, short event) {
 
     /* Configure the new socket */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
-    /* res |= UA_EventLoopZephyr_setNonBlocking(newsockfd); Inherited from the listen-socket */
+    /* Non-blocking like the listen socket. Zephyr does not pass O_NONBLOCK on
+     * to an accepted socket; a blocking send would stall the EventLoop for up
+     * to CONFIG_NET_SOCKET_MAX_SEND_WAIT when the peer does not read. */
+    res |= UA_EventLoopZephyr_setNonBlocking(newsockfd);
     res |= UA_EventLoopZephyr_setNoSigPipe(newsockfd); /* Suppress interrupts from the socket */
     res |= TCP_setNoNagle(newsockfd);     /* Disable Nagle's algorithm */
     if(res != UA_STATUSCODE_GOOD) {
@@ -777,6 +786,13 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     int error = 0;
     UA_pollfd pollFd = {0};
     pollFd.events = UA_POLLOUT;
+
+    /* The send blocks the EventLoop until the buffer is out. It gives up when
+     * the socket takes nothing for sendTimeout ms (the peer stopped reading),
+     * not when a slow peer takes long. The real monotonic clock, as the
+     * EventLoop's may be simulated and would not advance while we wait. */
+    UA_UInt32 sendTimeout = pcm->sendTimeout;
+    UA_DateTime deadline = 0;
     size_t nWritten = 0;
     do {
         /* Keep lookup and the non-blocking send together. A concurrent close
@@ -801,8 +817,21 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
         if(n < 0) {
             if(error == UA_INTERRUPTED)
                 continue;
-            if(error != UA_WOULDBLOCK && error != UA_AGAIN)
+            if(error != UA_WOULDBLOCK && error != UA_AGAIN && error != UA_NOBUFS)
                 goto shutdown;
+            if(sendTimeout > 0) {
+                UA_DateTime now = UA_DateTime_nowMonotonic();
+                if(deadline == 0)
+                    deadline = now + (UA_DateTime)sendTimeout * UA_DATETIME_MSEC;
+                else if(now >= deadline)
+                    goto timeout;
+            }
+            /* Zephyr has no network buffers left. POLLOUT does not tell when they
+             * are back, only that the send window is open. */
+            if(error == UA_NOBUFS) {
+                k_msleep(TCP_NOBUFSINTERVAL);
+                continue;
+            }
             /* Wait for send capacity, then revalidate the connection. */
             int ready = UA_poll(&pollFd, 1, 100);
             if(ready < 0 && UA_ERRNO != UA_INTERRUPTED) {
@@ -816,6 +845,7 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
             goto shutdown;
         }
         nWritten += (size_t)n;
+        deadline = 0; /* Progress: the bound starts again */
     } while(nWritten < buf->length);
 
     UA_EventLoopZephyr_freeNetworkBuffer(cm, connectionId, buf);
@@ -825,6 +855,15 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
                    "TCP %" PRIuPTR " | Send failed: %s (%d)",
                    connectionId, strerror(error), error);
+    TCP_shutdownConnection(cm, connectionId);
+    UA_EventLoopZephyr_freeNetworkBuffer(cm, connectionId, buf);
+    return UA_STATUSCODE_BADCONNECTIONCLOSED;
+
+ timeout:
+    UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                   "TCP %" PRIuPTR " | Send made no progress for %u ms, "
+                   "%lu of %lu bytes sent", connectionId, (unsigned)sendTimeout,
+                   (unsigned long)nWritten, (unsigned long)buf->length);
     TCP_shutdownConnection(cm, connectionId);
     UA_EventLoopZephyr_freeNetworkBuffer(cm, connectionId, buf);
     return UA_STATUSCODE_BADCONNECTIONCLOSED;
@@ -1097,6 +1136,13 @@ TCP_eventSourceStart(UA_ConnectionManager *cm) {
     res = UA_EventLoopZephyr_allocateStaticBuffers(pcm);
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
+
+    /* Upper bound for a blocked send */
+    const UA_UInt32 *sendTimeout = (const UA_UInt32*)
+        UA_KeyValueMap_getScalar(&cm->eventSource.params,
+                                 tcpManagerParams[TCP_MANAGERPARAMINDEX_SENDTIMEOUT].name,
+                                 &UA_TYPES[UA_TYPES_UINT32]);
+    pcm->sendTimeout = (sendTimeout) ? *sendTimeout : TCP_DEFAULT_SENDTIMEOUT;
 
     /* Set the EventSource to the started state */
     cm->eventSource.state = UA_EVENTSOURCESTATE_STARTED;
