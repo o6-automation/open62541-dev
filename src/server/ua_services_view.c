@@ -661,21 +661,11 @@ typedef struct {
     UA_ReferenceDescription *descr;
 } RefResult;
 
+/* Room for one more reference. Starts small, most nodes have a few references, and
+ * never grows beyond the page. */
 static UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
-RefResult_init(RefResult *rr) {
-    memset(rr, 0, sizeof(RefResult));
-    rr->descr = (UA_ReferenceDescription*)
-        UA_Array_new(UA_REFTREE_INITIAL_SIZE, &UA_TYPES[UA_TYPES_REFERENCEDESCRIPTION]);
-    if(!rr->descr)
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    rr->capacity = UA_REFTREE_INITIAL_SIZE;
-    rr->size = 0;
-    return UA_STATUSCODE_GOOD;
-}
-
-static UA_StatusCode UA_INTERNAL_FUNC_ATTR_WARN_UNUSED_RESULT
-RefResult_double(RefResult *rr) {
-    size_t newSize = rr->capacity * 2;
+RefResult_grow(RefResult *rr, size_t maxReferences) {
+    size_t newSize = UA_MIN(rr->capacity ? rr->capacity * 2 : 4, maxReferences);
     UA_ReferenceDescription *rd = (UA_ReferenceDescription*)
         UA_realloc(rr->descr, newSize * sizeof(UA_ReferenceDescription));
     if(!rd)
@@ -688,7 +678,6 @@ RefResult_double(RefResult *rr) {
 
 static void
 RefResult_clear(RefResult *rr) {
-    UA_assert(rr->descr != NULL);
     for(size_t i = 0; i < rr->size; i++)
         UA_ReferenceDescription_clear(&rr->descr[i]);
     UA_free(rr->descr);
@@ -756,7 +745,7 @@ addReferenceDescription(struct BrowseContext *bc, UA_NodePointer nodeP,
     /* Ensure capacity is left */
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     if(bc->rr.size >= bc->rr.capacity) {
-        res = RefResult_double(&bc->rr);
+        res = RefResult_grow(&bc->rr, bc->cp->maxReferences);
         if(res != UA_STATUSCODE_GOOD)
            return res;
     }
@@ -1121,9 +1110,7 @@ Operation_BrowseWithContextAndNode(UA_Server *server,
     bc.status = UA_STATUSCODE_GOOD;
     bc.done = false;
     bc.activeCP = false;
-    result->statusCode = RefResult_init(&bc.rr);
-    if(result->statusCode != UA_STATUSCODE_GOOD)
-        return;
+    memset(&bc.rr, 0, sizeof(RefResult));
 
     browsePage(&bc, node, result);
     if(bc.status != UA_STATUSCODE_GOOD || bc.done) {
@@ -1337,9 +1324,7 @@ Operation_BrowseNext(UA_Server *server,
     bc.status = UA_STATUSCODE_GOOD;
     bc.done = false;
     bc.activeCP = true;
-    result->statusCode = RefResult_init(&bc.rr);
-    if(result->statusCode != UA_STATUSCODE_GOOD)
-        return;
+    memset(&bc.rr, 0, sizeof(RefResult));
 
     browsePage(&bc, NULL, result);
     if(bc.status != UA_STATUSCODE_GOOD || bc.done)
