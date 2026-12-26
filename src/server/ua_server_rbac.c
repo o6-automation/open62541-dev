@@ -961,6 +961,17 @@ UA_Server_getRoles(UA_Server *server, size_t *rolesSize,
 /* Public API: Node Role Permissions     */
 /*****************************************/
 
+/* Write the permissionIndex of a node, without its reference counts */
+static UA_StatusCode
+storePermissionIndex(UA_Server *server, const UA_NodeId *nodeId,
+                     UA_PermissionIndex newIndex) {
+    UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
+    if(!editNode)
+        return UA_STATUSCODE_BADNODEIDUNKNOWN;
+    editNode->head.permissionIndex = newIndex;
+    return UA_NODESTORE_COMMIT_RELEASE(server, editNode);
+}
+
 /* Internal helper: set permissionIndex on a single node.
  * Must be called with the server lock held. */
 static UA_StatusCode
@@ -979,14 +990,15 @@ setNodePermissionIndexLocked(UA_Server *server, const UA_NodeId *nodeId,
         return UA_STATUSCODE_GOOD;
     }
 
+    /* Set the new index */
+    editNode->head.permissionIndex = newIndex;
+    UA_StatusCode res = UA_NODESTORE_COMMIT_RELEASE(server, editNode);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
     /* Update refCounts */
     decrementRolePermissionsRefCount(server, currentIndex);
     incrementRefCount(server, newIndex);
-
-    /* Set the new index */
-    editNode->head.permissionIndex = newIndex;
-    UA_NODESTORE_RELEASE(server, (const UA_Node*)editNode);
-
     return UA_STATUSCODE_GOOD;
 }
 
@@ -1731,15 +1743,13 @@ addRolePermissionsInternal(UA_Server *server, const UA_NodeId *nodeId,
         incrementRefCount(server, targetIndex);
 
         /* Update node's permission index */
-        UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
-        if(!editNode) {
+        res = storePermissionIndex(server, nodeId, targetIndex);
+        if(res != UA_STATUSCODE_GOOD) {
             /* Rollback refcount changes */
             decrementRolePermissionsRefCount(server, targetIndex);
             incrementRefCount(server, currentIndex);
-            return UA_STATUSCODE_BADNODEIDUNKNOWN;
+            return res;
         }
-        editNode->head.permissionIndex = targetIndex;
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)editNode);
     }
 
     return UA_STATUSCODE_GOOD;
@@ -1892,15 +1902,13 @@ removeRolePermissionsInternal(UA_Server *server, const UA_NodeId *nodeId,
         if(targetIndex != UA_PERMISSION_INDEX_INVALID)
             incrementRefCount(server, targetIndex);
 
-        UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
-        if(!editNode) {
+        UA_StatusCode storeRes = storePermissionIndex(server, nodeId, targetIndex);
+        if(storeRes != UA_STATUSCODE_GOOD) {
             if(targetIndex != UA_PERMISSION_INDEX_INVALID)
                 decrementRolePermissionsRefCount(server, targetIndex);
             incrementRefCount(server, currentIndex);
-            return UA_STATUSCODE_BADNODEIDUNKNOWN;
+            return storeRes;
         }
-        editNode->head.permissionIndex = targetIndex;
-        UA_NODESTORE_RELEASE(server, (const UA_Node*)editNode);
     }
 
     return UA_STATUSCODE_GOOD;
@@ -1977,18 +1985,13 @@ setNodePermissionIndexDirect(UA_Server *server, const UA_NodeId *nodeId,
     if(permissionIndex != UA_PERMISSION_INDEX_INVALID)
         incrementRefCount(server, permissionIndex);
 
-    UA_Node *editNode = UA_NODESTORE_GET_EDIT(server, nodeId);
-    if(!editNode) {
+    UA_StatusCode res = storePermissionIndex(server, nodeId, permissionIndex);
+    if(res != UA_STATUSCODE_GOOD) {
         if(permissionIndex != UA_PERMISSION_INDEX_INVALID)
             decrementRolePermissionsRefCount(server, permissionIndex);
         incrementRefCount(server, currentIndex);
-        return UA_STATUSCODE_BADNODEIDUNKNOWN;
     }
-
-    editNode->head.permissionIndex = permissionIndex;
-    UA_NODESTORE_RELEASE(server, (const UA_Node*)editNode);
-
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 struct SetNodePermissionIndexContext {

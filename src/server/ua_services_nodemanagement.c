@@ -76,8 +76,10 @@ UA_Server_setNodeLocks(UA_Server *server, UA_NodeId nodeId, UA_NodeLockMask lock
         res = UA_STATUSCODE_BADINVALIDSTATE;
         if(node->head.ownerIndex == server->currentOwner) {
             res = validateNodeLocks(node->head.nodeClass, locks);
-            if(res == UA_STATUSCODE_GOOD)
+            if(res == UA_STATUSCODE_GOOD) {
                 node->head.lockMask = locks;
+                res = UA_NODESTORE_COMMIT(server, node);
+            }
         }
         UA_NODESTORE_RELEASE(server, node);
     }
@@ -162,10 +164,12 @@ UA_Server_transferNodeOwnership(UA_Server *server, UA_NodeId nodeId,
         UA_Byte next = server->currentOwner;
         if(nodeOwnerPointer(server, old) == expectedOwner &&
            (old == next || server->nodeOwners[next].registered)) {
-            retainNodeOwner(server, next);
-            releaseNodeOwner(server, old);
             node->head.ownerIndex = next;
-            res = UA_STATUSCODE_GOOD;
+            res = UA_NODESTORE_COMMIT(server, node);
+            if(res == UA_STATUSCODE_GOOD) {
+                retainNodeOwner(server, next);
+                releaseNodeOwner(server, old);
+            }
         }
         UA_NODESTORE_RELEASE(server, node);
     }
@@ -202,8 +206,7 @@ setNodeContext(UA_Server *server, UA_NodeId nodeId, void *nodeContext) {
         return UA_STATUSCODE_BADNOTWRITABLE;
     }
     node->head.context = nodeContext;
-    UA_NODESTORE_RELEASE(server, node);
-    return UA_STATUSCODE_GOOD;
+    return UA_NODESTORE_COMMIT_RELEASE(server, node);
 }
 
 UA_StatusCode
@@ -1742,14 +1745,16 @@ setReferenceTypeSubtypes(UA_Server *server, const UA_ReferenceTypeNode *node) {
 
     /* Add the ReferenceTypeIndex of this node */
     const UA_ReferenceTypeSet *newRefSet = &node->subTypes;
-    for(size_t i = 0; i < parentsSize; i++) {
-        editNode(server, &parents[i].nodeId,
-                 0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
-                 addReferenceTypeSubtype, (void*)(uintptr_t)newRefSet);
+    for(size_t i = 0; i < parentsSize && res == UA_STATUSCODE_GOOD; i++) {
+        if(!UA_ExpandedNodeId_isLocal(&parents[i]))
+            continue; /* A supertype in another server has no node here */
+        res = editNode(server, &parents[i].nodeId,
+                       0, UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID,
+                       addReferenceTypeSubtype, (void*)(uintptr_t)newRefSet);
     }
 
     UA_Array_delete(parents, parentsSize, &UA_TYPES[UA_TYPES_EXPANDEDNODEID]);
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode
@@ -1766,6 +1771,8 @@ setVariableNodeDynamic(UA_Server *server, const UA_NodeId *nodeId,
         ((UA_VariableNode*)node)->isDynamic = isDynamic;
     else
         res = UA_STATUSCODE_BADINTERNALERROR;
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NODESTORE_COMMIT(server, node);
     UA_NODESTORE_RELEASE(server, node);
     return res;
 }
@@ -2725,6 +2732,8 @@ editSingleReference(UA_Server *server, const UA_NodeId *nodeId, UA_Byte ri,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_StatusCode res = add ? UA_Node_addReference(node, ri, forward, target, nameHash) :
                              UA_Node_deleteReference(node, ri, forward, target);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_NODESTORE_COMMIT(server, node);
     UA_NODESTORE_RELEASE(server, node);
     return res;
 }
@@ -3189,7 +3198,7 @@ UA_Server_deleteReference(UA_Server *server, const UA_NodeId sourceNodeId,
 /****************************/
 
 /* Check and optionally lock the fields in the same edit as the callback
- * installation. The caller releases the editable node on success. */
+ * installation. The caller commits and releases the editable node on success. */
 UA_StatusCode
 getNodeForCallbackEdit(UA_Server *server, const UA_NodeId *id, UA_UInt32 classes,
                        UA_NodeLockMask fields, UA_Boolean lock, UA_Node **out) {
@@ -3247,8 +3256,7 @@ setVariableNode_internalValueSource(UA_Server *server, const UA_NodeId nodeId,
     vn->valueSourceType = UA_VALUESOURCETYPE_INTERNAL;
     UA_ValueSourceNotifications empty = {0};
     vn->valueSource.internal.notifications = notifications ? *notifications : empty;
-    UA_NODESTORE_RELEASE(server, node);
-    return UA_STATUSCODE_GOOD;
+    return UA_NODESTORE_COMMIT_RELEASE(server, node);
 }
 
 UA_StatusCode
@@ -3279,7 +3287,7 @@ UA_Server_setVariableNode_externalValueSource(UA_Server *server, const UA_NodeId
         vn->valueSource.external.value = (UA_atomic(UA_DataValue*)*)(uintptr_t)value;
         UA_ValueSourceNotifications empty = {0};
         vn->valueSource.external.notifications = notifications ? *notifications : empty;
-        UA_NODESTORE_RELEASE(server, node);
+        res = UA_NODESTORE_COMMIT_RELEASE(server, node);
     }
     unlockServer(server);
     return res;
@@ -3300,8 +3308,7 @@ setVariableNode_callbackValueSourceEx(UA_Server *server, const UA_NodeId nodeId,
     installCallbackValueSource(&node->variableNode, evs);
     if(nodeContext)
         node->head.context = nodeContext;
-    UA_NODESTORE_RELEASE(server, node);
-    return UA_STATUSCODE_GOOD;
+    return UA_NODESTORE_COMMIT_RELEASE(server, node);
 }
 
 UA_StatusCode
@@ -3406,8 +3413,7 @@ setNodeTypeLifecycle(UA_Server *server, UA_NodeId nodeId,
         node->objectTypeNode.lifecycle = lifecycle;
     else
         node->variableTypeNode.lifecycle = lifecycle;
-    UA_NODESTORE_RELEASE(server, node);
-    return UA_STATUSCODE_GOOD;
+    return UA_NODESTORE_COMMIT_RELEASE(server, node);
 }
 
 UA_StatusCode

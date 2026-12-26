@@ -2480,6 +2480,41 @@ START_TEST(ReferenceHooks_DuplicateKeepsReference) {
                            UA_BROWSEDIRECTION_INVERSE));
 } END_TEST
 
+/* A new ReferenceType is added to the subtypes of all its supertypes. One that is
+ * in another server has no node here. */
+START_TEST(AddReferenceType_RemoteSupertype) {
+    UA_NodeId parent = registerRefType("HasRemoteSuper", "IsRemoteSuperOf");
+    UA_NodeId hasSubtype = UA_NODEID_NUMERIC(0, UA_NS0ID_HASSUBTYPE);
+    UA_ExpandedNodeId remote = UA_EXPANDEDNODEID_NUMERIC(1, 4711);
+    remote.serverIndex = 1;
+    ck_assert_uint_eq(UA_Server_addReference(server, parent, hasSubtype, remote, false),
+                      UA_STATUSCODE_GOOD);
+    UA_NodeId child;
+    UA_ReferenceTypeAttributes attr = UA_ReferenceTypeAttributes_default;
+    ck_assert_uint_eq(UA_Server_addReferenceTypeNode(server, UA_NODEID_NULL, parent, hasSubtype,
+                                                     UA_QUALIFIEDNAME(1, "HasRemoteSuperSub"),
+                                                     attr, NULL, &child),
+                      UA_STATUSCODE_GOOD);
+
+    /* The local supertypes know the new one */
+    UA_NodeId objects = UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER);
+    hooksSource = addObjInstance(objects, "remoteSuperSrc");
+    hooksTarget = addObjInstance(objects, "remoteSuperTgt");
+    UA_ExpandedNodeId target;
+    UA_ExpandedNodeId_init(&target);
+    target.nodeId = hooksTarget;
+    ck_assert_uint_eq(UA_Server_addReference(server, hooksSource, child, target, true),
+                      UA_STATUSCODE_GOOD);
+    UA_BrowseDescription bd;
+    UA_BrowseDescription_init(&bd);
+    bd.nodeId = hooksSource;
+    bd.referenceTypeId = parent;
+    bd.includeSubtypes = true;
+    UA_BrowseResult br = UA_Server_browse(server, 0, &bd);
+    ck_assert_uint_eq(br.referencesSize, 1);
+    UA_BrowseResult_clear(&br);
+} END_TEST
+
 /* Additional references supplied by the test nodestore. Deletes leave a hole
  * so outstanding positions remain valid. */
 typedef struct {
@@ -3937,6 +3972,7 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ReferenceHooks_DeleteDispatchesToEditReference);
     tcase_add_test(tc_referencehooks, ReferenceHooks_DuplicateKeepsReference);
     tcase_add_test(tc_referencehooks, ReferenceHooks_FailedAddKeepsExistingReference);
+    tcase_add_test(tc_referencehooks, AddReferenceType_RemoteSupertype);
     tcase_add_test(tc_referencehooks, ShadowBrowse_NativeThenShadow);
     tcase_add_test(tc_referencehooks, ShadowBrowse_FilteredChunks);
     tcase_add_test(tc_referencehooks, ShadowBrowse_MultipleKindsAcrossPages);

@@ -1892,6 +1892,9 @@ writeNodeValueAttribute(UA_Server *server,
             &node->valueSource.internal.notifications :
             &node->valueSource.external.notifications;
         retval = writeInternalValueAttribute(oldValue, &adjustedValue, rangeptr);
+        /* An external value is not part of the node */
+        if(retval == UA_STATUSCODE_GOOD && internal)
+            retval = UA_NODESTORE_COMMIT(server, (UA_Node*)node);
         if(retval == UA_STATUSCODE_GOOD && notifications->onWrite)
             UA_SESSION_CALLBACK(server,
                 notifications->onWrite(server, &session->sessionId, session->context,
@@ -2056,8 +2059,8 @@ updateLocalizedText(const UA_LocalizedText *source, UA_LocalizedText *target) {
  * calls. Async writes enter here when Operation_Write is resumed. */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
 static void
-triggerImmediateDataChange(UA_Server *server,
-                           UA_Node *node, const UA_WriteValue *wvalue) {
+triggerImmediateDataChange(UA_Server *server, const UA_Node *node,
+                           const UA_WriteValue *wvalue) {
     if(server->state != UA_LIFECYCLESTATE_STARTED)
         return;
 
@@ -2353,6 +2356,11 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
         break;
     }
 
+    /* Save the node before the change is announced. A written value has been
+     * saved already. */
+    if(retval == UA_STATUSCODE_GOOD && wvalue->attributeId != UA_ATTRIBUTEID_VALUE)
+        retval = UA_NODESTORE_COMMIT(server, node);
+
     /* Check if writing succeeded */
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_INFO_SESSION(server->config.logging, session,
@@ -2363,7 +2371,20 @@ copyAttributeIntoNode(UA_Server *server, UA_Node *node, const UA_WriteValue *wva
 
     /* Trigger MonitoredItems with no SamplingInterval */
 #ifdef UA_ENABLE_SUBSCRIPTIONS
-    triggerImmediateDataChange(server, node, wvalue);
+    if(!server->config.nodestore->commitNode) {
+        triggerImmediateDataChange(server, node, wvalue);
+    } else if(node->head.monitoredItems) {
+        /* A callback of the application may have edited the node again since the
+         * commit. Report what is stored now. */
+        const UA_Node *stored =
+            UA_NODESTORE_GET_SELECTIVE(server, &node->head.nodeId,
+                                       UA_NODEATTRIBUTESMASK_ALL, UA_REFERENCETYPESET_NONE,
+                                       UA_BROWSEDIRECTION_INVALID);
+        if(stored) {
+            triggerImmediateDataChange(server, stored, wvalue);
+            UA_NODESTORE_RELEASE(server, stored);
+        }
+    }
 #endif
 
     return UA_STATUSCODE_GOOD;

@@ -342,6 +342,7 @@ restoreArgumentProperty(UA_Server *server, const UA_NodeId *id, SavedProperty *s
             UA_DataValue_init(&saved->value);
             args = NULL;
             size = 0;
+            (void)UA_NODESTORE_COMMIT(server, node); /* already undoing an error */
         }
         UA_NODESTORE_RELEASE(server, node);
     }
@@ -418,6 +419,7 @@ restoreSignature(UA_Server *server, const UA_NodeId *nodeId, const UA_NodeId ids
         method->method = callback;
         if(locked)
             edit->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
+        (void)UA_NODESTORE_COMMIT(server, edit); /* already undoing an error */
     }
     UA_NODESTORE_RELEASE(server, edit);
 }
@@ -432,6 +434,7 @@ captureSignature(UA_Server *server, const UA_NodeId *nodeId,
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
     UA_Node *properties[2] = {NULL, NULL};
     ArgumentList lists[2] = {{0}};
+    UA_Boolean moved = false;
     UA_StatusCode retval = checkMethodFinish(server, edit, def);
     if(retval != UA_STATUSCODE_GOOD) {
         UA_NODESTORE_RELEASE(server, edit);
@@ -467,17 +470,25 @@ captureSignature(UA_Server *server, const UA_NodeId *nodeId,
             method->head.lockMask |= UA_NODELOCK_CALLBACKS;
     }
 
+    /* The editable nodes own the arrays now, also if they cannot be saved */
+    moved = true;
+    retval = UA_NODESTORE_COMMIT(server, edit);
+    for(size_t i = 0; i < 2 && retval == UA_STATUSCODE_GOOD; i++) {
+        if(properties[i])
+            retval = UA_NODESTORE_COMMIT(server, properties[i]);
+    }
+
  cleanup:
     UA_NODESTORE_RELEASE(server, edit);
     for(size_t i = 0; i < 2; i++) {
         if(properties[i])
             UA_NODESTORE_RELEASE(server, properties[i]);
     }
-    if(retval != UA_STATUSCODE_GOOD)
+    if(!moved)
         return retval;
 
     /* The parent may already have run the Method's constructors. */
-    if(!constructed)
+    if(retval == UA_STATUSCODE_GOOD && !constructed)
         retval = recursiveCallConstructors(server, nodeId, NULL);
     if(retval != UA_STATUSCODE_GOOD)
         restoreSignature(server, nodeId, ids, saved, callback, def && def->lock);
@@ -603,6 +614,7 @@ copyPropertySignature(UA_Server *server, const UA_NodeId *declarationId,
             values[i].value.data = NULL;
             values[i].value.arrayLength = 0;
         }
+        res = UA_NODESTORE_COMMIT(server, edit);
     }
     UA_NODESTORE_RELEASE(server, edit);
 
@@ -744,7 +756,7 @@ setMethodNode_callbackEx(UA_Server *server, const UA_NodeId methodNodeId,
                                               UA_NODELOCK_CALLBACKS, lock, &node);
     if(res == UA_STATUSCODE_GOOD) {
         node->methodNode.method = methodCallback;
-        UA_NODESTORE_RELEASE(server, node);
+        res = UA_NODESTORE_COMMIT_RELEASE(server, node);
     }
     return res;
 }

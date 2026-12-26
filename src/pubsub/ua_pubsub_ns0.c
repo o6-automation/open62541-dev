@@ -2477,7 +2477,7 @@ configurePubSubMethod(UA_Server *server, UA_NodeId id, UA_MethodCallback callbac
             if(n->head.ownerIndex == server->currentOwner)
                 n->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
         }
-        UA_NODESTORE_RELEASE(server, n);
+        return UA_NODESTORE_COMMIT_RELEASE(server, n);
     }
     return UA_STATUSCODE_GOOD;
 }
@@ -2551,7 +2551,7 @@ configurePubSubCallbacks(UA_Server *server, UA_Boolean install) {
                 if(n->head.ownerIndex == server->currentOwner)
                     n->head.lockMask &= (UA_NodeLockMask)~UA_NODELOCK_CALLBACKS;
             }
-            UA_NODESTORE_RELEASE(server, n);
+            res |= UA_NODESTORE_COMMIT_RELEASE(server, n);
         }
     }
     return res;
