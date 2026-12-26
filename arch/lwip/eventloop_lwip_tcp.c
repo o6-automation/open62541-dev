@@ -13,14 +13,17 @@
 #if defined(UA_ARCHITECTURE_LWIP)
 
 /* Configuration parameters */
-#define TCP_MANAGERPARAMS 3
+#define TCP_MANAGERPARAMS 4
 #define TCP_MANAGERPARAMINDEX_SENDTIMEOUT 2
+#define TCP_MANAGERPARAMINDEX_SENDTOTALTIMEOUT 3
 #define TCP_DEFAULT_SENDTIMEOUT 10000 /* ms */
+#define TCP_SENDPOLLINTERVAL 100 /* ms */
 
 static UA_KeyValueRestriction tcpManagerParams[TCP_MANAGERPARAMS] = {
     {{0, UA_STRING_STATIC("recv-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
     {{0, UA_STRING_STATIC("send-bufsize")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
-    {{0, UA_STRING_STATIC("send-timeout")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
+    {{0, UA_STRING_STATIC("send-timeout")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false},
+    {{0, UA_STRING_STATIC("send-total-timeout")}, &UA_TYPES[UA_TYPES_UINT32], false, true, false}
 };
 
 #define TCP_PARAMETERSSIZE 7
@@ -52,6 +55,10 @@ typedef struct {
     UA_ConnectionManager_connectionCallback applicationCB;
     void *application;
     void *context;
+
+    /* How long the sends waited in the EventLoop iteration sendIteration */
+    UA_DateTime sendWaited;
+    UA_UInt32 sendIteration;
 } TCP_FD;
 
 static void
@@ -833,6 +840,38 @@ TCP_shutdownConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
     return UA_STATUSCODE_GOOD;
 }
 
+/* Add to the time the sends of this EventLoop iteration have waited. Returns
+ * false when sendTotalTimeout is used up. A connection that has itself waited
+ * for less than one poll interval may go on: it does not pay for the slow peer
+ * that was served before it. */
+static UA_Boolean
+TCP_addSendWait(UA_LWIPConnectionManager *pcm, uintptr_t connectionId,
+                UA_DateTime waited) {
+    if(pcm->sendTotalTimeout == 0)
+        return true;
+
+    UA_Boolean go = true;
+    UA_EventLoopLWIP *el = (UA_EventLoopLWIP*)pcm->cm.eventSource.eventLoop;
+    UA_LOCK(&el->elMutex);
+    if(pcm->sendIteration != el->iteration) {
+        pcm->sendIteration = el->iteration;
+        pcm->sendWaited = 0;
+    }
+    pcm->sendWaited += waited;
+    TCP_FD *conn = (TCP_FD*)ZIP_FIND(UA_FDTree, &pcm->fds, &connectionId);
+    if(conn) {
+        if(conn->sendIteration != el->iteration) {
+            conn->sendIteration = el->iteration;
+            conn->sendWaited = 0;
+        }
+        conn->sendWaited += waited;
+        go = (pcm->sendWaited < (UA_DateTime)pcm->sendTotalTimeout * UA_DATETIME_MSEC ||
+              conn->sendWaited < TCP_SENDPOLLINTERVAL * UA_DATETIME_MSEC);
+    }
+    UA_UNLOCK(&el->elMutex);
+    return go;
+}
+
 static UA_StatusCode
 TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                        const UA_KeyValueMap *params, UA_ByteString *buf) {
@@ -843,11 +882,15 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
     pollFd.events = UA_POLLOUT;
 
     /* The send blocks the EventLoop until the buffer is out. It gives up when
-     * the socket takes nothing for sendTimeout ms (the peer stopped reading),
-     * not when a slow peer takes long. The real monotonic clock, as the
-     * EventLoop's may be simulated and would not advance while we wait. */
-    UA_UInt32 sendTimeout = pcm->sendTimeout;
-    UA_DateTime deadline = 0;
+     * the socket takes nothing for sendTimeout ms, or when the sends of this
+     * EventLoop iteration have waited for sendTotalTimeout ms. The real
+     * monotonic clock, as the EventLoop's may be simulated and would not
+     * advance while we wait. */
+    UA_Boolean waiting = false;
+    UA_DateTime waitStart = 0; /* since the last progress */
+    UA_DateTime waitCounted = 0;
+    const char *limitName = "send-timeout";
+    UA_UInt32 limit = pcm->sendTimeout;
     size_t nWritten = 0;
     do {
         /* Keep lookup and the non-blocking send together. A concurrent close
@@ -874,15 +917,29 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
                 continue;
             if(error != UA_WOULDBLOCK && error != UA_AGAIN && error != UA_INPROGRESS)
                 goto shutdown;
-            if(sendTimeout > 0) {
-                UA_DateTime now = UA_DateTime_nowMonotonic();
-                if(deadline == 0)
-                    deadline = now + (UA_DateTime)sendTimeout * UA_DATETIME_MSEC;
-                else if(now >= deadline)
-                    goto timeout;
+
+            /* Has a limit been reached? */
+            UA_DateTime now = UA_DateTime_nowMonotonic();
+            if(!waiting) {
+                waiting = true;
+                waitStart = now;
+                waitCounted = now;
             }
-            /* Wait for send capacity, then revalidate the connection. */
-            int ready = UA_poll(&pollFd, 1, 100);
+            if(pcm->sendTimeout > 0 &&
+               now - waitStart >= (UA_DateTime)pcm->sendTimeout * UA_DATETIME_MSEC)
+                goto timeout;
+            if(!TCP_addSendWait(pcm, connectionId, now - waitCounted)) {
+                limitName = "send-total-timeout";
+                limit = pcm->sendTotalTimeout;
+                goto timeout;
+            }
+            waitCounted = now;
+
+            /* Wait for send capacity, then revalidate the connection. Retry
+             * the send also when nothing was signaled: a socket can take data
+             * long before it counts as writable (on Linux when a third of the
+             * send buffer is free). */
+            int ready = UA_poll(&pollFd, 1, TCP_SENDPOLLINTERVAL);
             if(ready < 0 && UA_ERRNO != UA_INTERRUPTED) {
                 error = UA_ERRNO;
                 goto shutdown;
@@ -894,7 +951,10 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
             goto shutdown;
         }
         nWritten += (size_t)n;
-        deadline = 0; /* Progress: the bound starts again */
+        if(waiting) { /* Progress: the send-timeout starts again */
+            waiting = false;
+            TCP_addSendWait(pcm, connectionId, UA_DateTime_nowMonotonic() - waitCounted);
+        }
     } while(nWritten < buf->length);
 
     UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
@@ -910,8 +970,8 @@ TCP_sendWithConnection(UA_ConnectionManager *cm, uintptr_t connectionId,
 
  timeout:
     UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
-                   "TCP %" PRIuPTR " | Send made no progress for %u ms, "
-                   "%lu of %lu bytes sent", connectionId, (unsigned)sendTimeout,
+                   "TCP %" PRIuPTR " | Send reached the %s of %u ms, "
+                   "%lu of %lu bytes sent", connectionId, limitName, (unsigned)limit,
                    (unsigned long)nWritten, (unsigned long)buf->length);
     TCP_shutdownConnection(cm, connectionId);
     UA_EventLoopLWIP_freeNetworkBuffer(cm, connectionId, buf);
@@ -1233,12 +1293,17 @@ TCP_eventSourceStart(UA_EventSource *es) {
     if(res != UA_STATUSCODE_GOOD)
         goto finish;
 
-    /* Upper bound for a blocked send */
+    /* Upper bounds for blocked sends */
     const UA_UInt32 *sendTimeout = (const UA_UInt32*)
         UA_KeyValueMap_getScalar(&cm->eventSource.params,
                                  tcpManagerParams[TCP_MANAGERPARAMINDEX_SENDTIMEOUT].name,
                                  &UA_TYPES[UA_TYPES_UINT32]);
     pcm->sendTimeout = (sendTimeout) ? *sendTimeout : TCP_DEFAULT_SENDTIMEOUT;
+    const UA_UInt32 *sendTotalTimeout = (const UA_UInt32*)
+        UA_KeyValueMap_getScalar(&cm->eventSource.params,
+                                 tcpManagerParams[TCP_MANAGERPARAMINDEX_SENDTOTALTIMEOUT].name,
+                                 &UA_TYPES[UA_TYPES_UINT32]);
+    pcm->sendTotalTimeout = (sendTotalTimeout) ? *sendTotalTimeout : 0;
 
     /* Set the EventSource to the started state */
     cm->eventSource.state = UA_EVENTSOURCESTATE_STARTED;

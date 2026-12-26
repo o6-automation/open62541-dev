@@ -627,8 +627,19 @@ UA_EventLoop_new_GLib(const UA_Logger *logger, void *glibMainContext);
  *    the socket takes no data (the peer does not read, the network stack is
  *    out of memory). Sending blocks the EventLoop; when nothing could be sent
  *    for that long, the connection is closed and the send returns
- *    BadConnectionClosed. A slow peer that keeps reading is not affected. 0
+ *    BadConnectionClosed. Every progress starts the time again. A peer that
+ *    reads very slowly can be closed too: its network stack announces free
+ *    receive buffer in large steps, and nothing can be sent in between. 0
  *    waits without bound. (default: 10000)
+ *
+ * 0:send-total-timeout [uint32]
+ *    Upper bound in milliseconds for the time that all sends of one EventLoop
+ *    iteration wait together, whether they make progress or not. It keeps a
+ *    slow peer from holding the EventLoop with a long response, for example
+ *    where a watchdog checks that the EventLoop iterates. When the time is
+ *    used up, a send that has to wait closes its connection and returns
+ *    BadConnectionClosed; a connection that has itself waited for less than
+ *    100 ms in the iteration may go on. 0 disables the bound. (default: 0)
  *
  * **Open Connection Parameters:**
  *

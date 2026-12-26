@@ -274,6 +274,8 @@ UA_EventLoopZephyr_run(UA_EventLoopZephyr *el, UA_UInt32 timeout) {
 
     UA_LOG_TRACE(el->eventLoop.logger, UA_LOGCATEGORY_EVENTLOOP, "Iterate the EventLoop");
 
+    el->iteration++;
+
     /* Process cyclic callbacks */
     UA_DateTime dateBefore = el->eventLoop.dateTime_nowMonotonic(&el->eventLoop);
 

@@ -147,6 +147,7 @@ static gboolean
 glibSourcePrepare(GSource *source, gint *timeout_) {
     UA_EventLoopPOSIX *el = ((UA_EventLoopGLibSource*)source)->el;
     UA_LOCK(&el->elMutex);
+    el->iteration++; /* GLib prepares the source once per context iteration */
     UA_DateTime now = el->eventLoop.dateTime_nowMonotonic(&el->eventLoop);
     UA_DateTime next = UA_EventLoopPOSIX_nextTimer(&el->eventLoop);
     UA_UNLOCK(&el->elMutex);

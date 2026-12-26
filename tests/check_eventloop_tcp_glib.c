@@ -293,12 +293,100 @@ START_TEST(staticSendBuffer) {
     el = NULL;
 } END_TEST
 
+/* The GLib context drives the EventLoop. The time that the sends of one
+ * iteration may wait together starts again with every context iteration. */
+static uintptr_t stallIds[2];
+static size_t stallCount;
+static UA_UInt16 stallPort;
+
+static void
+stallCallback(UA_ConnectionManager *manager, uintptr_t id, void *application,
+              void **context, UA_ConnectionState state,
+              const UA_KeyValueMap *params, UA_ByteString msg) {
+    (void)manager; (void)application;
+    if(state != UA_CONNECTIONSTATE_ESTABLISHED || msg.length > 0)
+        return;
+    const UA_UInt16 *port = (const UA_UInt16*)UA_KeyValueMap_getScalar(
+        params, UA_QUALIFIEDNAME(0, "listen-port"), &UA_TYPES[UA_TYPES_UINT16]);
+    if(port)
+        stallPort = *port;
+    else if(*context && stallCount < 2)
+        stallIds[stallCount++] = id;
+}
+
+START_TEST(sendTotalTimeoutPerIteration) {
+    setupEL();
+    UA_UInt32 maxSockets = 0, timeout = 5000, totalTimeout = 500;
+    UA_KeyValueMap *cmParams = &cm->eventSource.params;
+    UA_KeyValueMap_setScalar(cmParams, UA_QUALIFIEDNAME(0, "max-connections"),
+                             &maxSockets, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_KeyValueMap_setScalar(cmParams, UA_QUALIFIEDNAME(0, "send-timeout"),
+                             &timeout, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_KeyValueMap_setScalar(cmParams, UA_QUALIFIEDNAME(0, "send-total-timeout"),
+                             &totalTimeout, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(el->start(el), UA_STATUSCODE_GOOD);
+
+    UA_KeyValueMap params = UA_KEYVALUEMAP_NULL;
+    UA_String address = UA_STRING("127.0.0.1");
+    UA_Boolean listen = true;
+    stallCount = 0;
+    stallPort = 0;
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "address"),
+                             &address, &UA_TYPES[UA_TYPES_STRING]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"),
+                             &stallPort, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"),
+                             &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    ck_assert_uint_eq(cm->openConnection(cm, &params, NULL, NULL, stallCallback),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_ne(stallPort, 0);
+
+    listen = false;
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "port"),
+                             &stallPort, &UA_TYPES[UA_TYPES_UINT16]);
+    UA_KeyValueMap_setScalar(&params, UA_QUALIFIEDNAME(0, "listen"),
+                             &listen, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    for(size_t i = 0; i < 2; i++)
+        ck_assert_uint_eq(cm->openConnection(cm, &params, NULL, (void*)0x01, stallCallback),
+                          UA_STATUSCODE_GOOD);
+    UA_KeyValueMap_clear(&params);
+    for(size_t i = 0; i < 100 && stallCount < 2; i++)
+        el->run(el, 10);
+    ck_assert_uint_eq(stallCount, 2);
+
+    /* The other side is in the same EventLoop and cannot read during a send */
+    for(size_t i = 0; i < 2; i++) {
+        UA_StatusCode res = UA_STATUSCODE_GOOD;
+        UA_DateTime t0 = UA_DateTime_nowMonotonic();
+        for(size_t j = 0; j < 1000 && res == UA_STATUSCODE_GOOD; j++) {
+            UA_ByteString buf;
+            ck_assert_uint_eq(cm->allocNetworkBuffer(cm, stallIds[i], &buf, 1u << 16),
+                              UA_STATUSCODE_GOOD);
+            memset(buf.data, 'x', buf.length);
+            res = cm->sendWithConnection(cm, stallIds[i], NULL, &buf);
+        }
+        UA_DateTime took = UA_DateTime_nowMonotonic() - t0;
+        ck_assert_uint_eq(res, UA_STATUSCODE_BADCONNECTIONCLOSED);
+        ck_assert_int_ge(took, 450 * UA_DATETIME_MSEC);
+        ck_assert_int_lt(took, 4 * UA_DATETIME_SEC); /* not the send-timeout */
+        ck_assert_uint_eq(el->run(el, 1), UA_STATUSCODE_GOOD);
+    }
+
+    el->stop(el);
+    for(size_t i = 0; i < 1000 && el->state != UA_EVENTLOOPSTATE_STOPPED; i++)
+        el->run(el, 1);
+    ck_assert(el->state == UA_EVENTLOOPSTATE_STOPPED);
+    el->free(el);
+    el = NULL;
+} END_TEST
+
 int main(void) {
     Suite *s  = suite_create("Test TCP EventLoop (GLib)");
     TCase *tc = tcase_create("test cases");
     tcase_add_test(tc, listenTCP);
     tcase_add_test(tc, connectTCP);
     tcase_add_test(tc, staticSendBuffer);
+    tcase_add_test(tc, sendTotalTimeoutPerIteration);
     suite_add_tcase(s, tc);
 
     SRunner *sr = srunner_create(s);

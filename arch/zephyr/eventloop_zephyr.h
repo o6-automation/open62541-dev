@@ -167,8 +167,12 @@ typedef struct {
     UA_ByteString rxBuffer;
     UA_ByteString txBuffer;
 
-    /* Upper bound for one blocked send in ms (TCP only, 0 = unbounded) */
+    /* TCP only: upper bounds in ms (0 = unbounded) for a send without progress
+     * and for the time all sends of an EventLoop iteration wait together */
     UA_UInt32 sendTimeout;
+    UA_UInt32 sendTotalTimeout;
+    UA_DateTime sendWaited;  /* in the iteration sendIteration */
+    UA_UInt32 sendIteration;
 
     /* Sorted tree of the FDs */
     size_t fdsSize;
@@ -188,6 +192,9 @@ typedef struct {
     /* Flag determining whether the eventloop is currently within the
      * "run" method */
     volatile UA_Boolean executing;
+
+    /* Counts the iterations of the EventLoop */
+    UA_UInt32 iteration;
 
     UA_RegisteredFD **fds;
     size_t fdsSize;
