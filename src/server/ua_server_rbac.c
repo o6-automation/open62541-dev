@@ -1524,34 +1524,22 @@ applyToHierarchicalChildrenIterator(void *context, UA_ReferenceTarget *t) {
 
     ctx->status = ctx->applyCallback(ctx->server, &childId, ctx->callbackContext);
     if(ctx->status != UA_STATUSCODE_GOOD)
-        return NULL;
+        return ctx;
 
-    const UA_Node *childNode = UA_NODESTORE_GET(ctx->server, &childId);
+    /* The nodestore can supply the references apart from the node */
+    const UA_Node *childNode =
+        UA_NODESTORE_GET_SELECTIVE(ctx->server, &childId, UA_NODEATTRIBUTESMASK_NODEID,
+                                   *ctx->hierarchRefsSet, UA_BROWSEDIRECTION_FORWARD);
     if(!childNode)
         return NULL;
-
-    for(size_t i = 0; i < childNode->head.referencesSize; i++) {
-        UA_NodeReferenceKind *rk = &childNode->head.references[i];
-
-        if(rk->isInverse)
-            continue;
-        if(!UA_ReferenceTypeSet_contains(ctx->hierarchRefsSet, rk->referenceTypeIndex))
-            continue;
-
-        void *res = UA_NodeReferenceKind_iterate(rk, applyToHierarchicalChildrenIterator, ctx);
-        if(res != NULL) {
-            UA_NODESTORE_RELEASE(ctx->server, childNode);
-            return res;
-        }
-
-        if(ctx->status != UA_STATUSCODE_GOOD) {
-            UA_NODESTORE_RELEASE(ctx->server, childNode);
-            return NULL;
-        }
-    }
-
+    UA_StatusCode res =
+        iterateReferences(ctx->server, &childNode->head, ctx->hierarchRefsSet,
+                          UA_BROWSEDIRECTION_FORWARD, NULL,
+                          applyToHierarchicalChildrenIterator, ctx);
     UA_NODESTORE_RELEASE(ctx->server, childNode);
-    return NULL;
+    if(ctx->status == UA_STATUSCODE_GOOD)
+        ctx->status = res;
+    return (ctx->status == UA_STATUSCODE_GOOD) ? NULL : ctx;
 }
 
 /* Apply a callback to all hierarchical children of a node.
@@ -1570,7 +1558,9 @@ applyToHierarchicalChildren(UA_Server *server, const UA_NodeId *nodeId,
     if(res != UA_STATUSCODE_GOOD)
         return res;
 
-    const UA_Node *node = UA_NODESTORE_GET(server, nodeId);
+    const UA_Node *node =
+        UA_NODESTORE_GET_SELECTIVE(server, nodeId, UA_NODEATTRIBUTESMASK_NODEID,
+                                   hierarchRefsSet, UA_BROWSEDIRECTION_FORWARD);
     if(!node)
         return UA_STATUSCODE_BADNODEIDUNKNOWN;
 
@@ -1580,22 +1570,10 @@ applyToHierarchicalChildren(UA_Server *server, const UA_NodeId *nodeId,
     ctx.callbackContext = callbackContext;
     ctx.applyCallback = callback;
     ctx.status = UA_STATUSCODE_GOOD;
-
-    for(size_t i = 0; i < node->head.referencesSize; i++) {
-        UA_NodeReferenceKind *rk = &node->head.references[i];
-
-        if(rk->isInverse)
-            continue;
-        if(!UA_ReferenceTypeSet_contains(&hierarchRefsSet, rk->referenceTypeIndex))
-            continue;
-
-        UA_NodeReferenceKind_iterate(rk, applyToHierarchicalChildrenIterator, &ctx);
-        if(ctx.status != UA_STATUSCODE_GOOD)
-            break;
-    }
-
+    res = iterateReferences(server, &node->head, &hierarchRefsSet, UA_BROWSEDIRECTION_FORWARD,
+                            NULL, applyToHierarchicalChildrenIterator, &ctx);
     UA_NODESTORE_RELEASE(server, node);
-    return ctx.status;
+    return (ctx.status != UA_STATUSCODE_GOOD) ? ctx.status : res;
 }
 
 /*******************************/
