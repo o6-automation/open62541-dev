@@ -2705,6 +2705,42 @@ START_TEST(ShadowBrowse_TypeDefinition) {
     UA_BrowseResult_clear(&br);
 } END_TEST
 
+/* The instances get the ModellingRule of the declaration, also when the
+ * nodestore supplies it apart from the node */
+START_TEST(ShadowBrowse_InstanceKeepsModellingRule) {
+    setupReferenceHookNodes();
+    shadowSize = 0;
+    hooksRefType = UA_NS0ID(HASMODELLINGRULE);
+    UA_Nodestore *ns = UA_Server_getConfig(server)->nodestore;
+    ns->editReference = shadowEdit;
+    ns->getAdditionalReferences = shadowBrowse;
+
+    UA_NodeId type, child, instance;
+    UA_ObjectTypeAttributes ta = UA_ObjectTypeAttributes_default;
+    ck_assert_uint_eq(UA_Server_addObjectTypeNode(server, UA_NODEID_NULL,
+        UA_NS0ID(BASEOBJECTTYPE), UA_NS0ID(HASSUBTYPE), UA_QUALIFIEDNAME(1, "Type"),
+        ta, NULL, &type), UA_STATUSCODE_GOOD);
+    UA_ObjectAttributes oa = UA_ObjectAttributes_default;
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, type,
+        UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Child"), UA_NS0ID(BASEOBJECTTYPE),
+        oa, NULL, &child), UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_addReference(server, child, hooksRefType,
+        UA_NS0EXID(MODELLINGRULE_MANDATORY), true), UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(shadowSize, 0);
+    ck_assert_uint_eq(UA_Server_addObjectNode(server, UA_NODEID_NULL, hooksSource,
+        UA_NS0ID(HASCOMPONENT), UA_QUALIFIEDNAME(1, "Instance"), type,
+        oa, NULL, &instance), UA_STATUSCODE_GOOD);
+
+    UA_QualifiedName name = UA_QUALIFIEDNAME(1, "Child");
+    UA_BrowsePathResult bpr = UA_Server_browseSimplifiedBrowsePath(server, instance, 1, &name);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(bpr.targetsSize, 1);
+    ck_assert(!UA_NodeId_equal(&bpr.targets[0].targetId.nodeId, &child));
+    ck_assert(hasReference(bpr.targets[0].targetId.nodeId, hooksRefType,
+                           UA_NS0ID(MODELLINGRULE_MANDATORY), UA_BROWSEDIRECTION_FORWARD));
+    UA_BrowsePathResult_clear(&bpr);
+} END_TEST
+
 static void
 countShadowDestructor(UA_Server *s, const UA_NodeId *sessionId, void *sessionContext,
                       const UA_NodeId *id, void *context) {
@@ -3944,6 +3980,7 @@ int main(void) {
     tcase_add_test(tc_referencehooks, ShadowBrowse_PathsAndRecursion);
     tcase_add_test(tc_referencehooks, ShadowBrowse_TypeDefinition);
     tcase_add_test(tc_referencehooks, ShadowBrowse_TypeLookupFailure);
+    tcase_add_test(tc_referencehooks, ShadowBrowse_InstanceKeepsModellingRule);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteLateReference);
     tcase_add_test(tc_referencehooks, ShadowBrowse_DeleteParentLookupFailure);
     tcase_add_test(tc_referencehooks, ShadowBrowse_RollbackParentLookupFailure);

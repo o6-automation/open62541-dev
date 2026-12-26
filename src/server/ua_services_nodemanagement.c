@@ -906,6 +906,25 @@ installCallbackValueSource(UA_VariableNode *vn, UA_CallbackValueSource source) {
     vn->valueSource.callback = source;
 }
 
+struct CopyReferencesContext {
+    UA_Node *node;
+    UA_StatusCode res;
+};
+
+static UA_Boolean
+copyReferences(void *context, UA_NodeReferenceKind *kind) {
+    struct CopyReferencesContext *ctx = (struct CopyReferencesContext*)context;
+    for(size_t i = 0; i < kind->targetsSize; i++) {
+        UA_ReferenceTarget *t = &kind->targets.array[i];
+        UA_ExpandedNodeId id = UA_NodePointer_toExpandedNodeId(t->targetId);
+        ctx->res = UA_Node_addReference(ctx->node, kind->referenceTypeIndex,
+                                        !kind->isInverse, &id, t->targetNameHash);
+        if(ctx->res != UA_STATUSCODE_GOOD)
+            return true;
+    }
+    return false;
+}
+
 static UA_StatusCode
 copyChildNode(UA_Server *server,
               const UA_NodeId *destinationNodeId,
@@ -998,6 +1017,20 @@ copyChildNode(UA_Server *server,
                                 UA_REFERENCETYPEINDEX_HASMODELLINGRULE);
     }
     UA_Node_deleteReferencesSubset(node, &reftypes_skipped);
+
+    /* The nodestore can supply the kept references apart from the node */
+    if(server->config.nodestore->getAdditionalReferences) {
+        struct CopyReferencesContext ctx = {node, UA_STATUSCODE_GOOD};
+        res = iterateAdditionalReferences(server->config.nodestore, &rd->nodeId.nodeId,
+                                          &reftypes_skipped, UA_BROWSEDIRECTION_BOTH,
+                                          copyReferences, &ctx);
+        if(res == UA_STATUSCODE_GOOD)
+            res = ctx.res;
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_NODESTORE_DELETE(server, node);
+            return res;
+        }
+    }
 
     /* Add the node to the nodestore */
     res = getNodeOwnerIndex(server, destinationNodeId, &node->head.ownerIndex);
