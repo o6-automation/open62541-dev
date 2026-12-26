@@ -427,15 +427,22 @@ void UA_Node_clear(UA_Node *node) {
     switch(head->nodeClass) {
     case UA_NODECLASS_OBJECT:
         break;
-    case UA_NODECLASS_METHOD:
-        UA_free(node->methodNode.inputArgumentTypes);
-        UA_Array_delete(node->methodNode.inputArguments,
-                        node->methodNode.inputArgumentsSize,
+    case UA_NODECLASS_METHOD: {
+        /* UA_Node_copy clears a node that it could not finish, and the caller
+         * deletes it afterwards */
+        UA_MethodNode *p = &node->methodNode;
+        UA_free(p->inputArgumentTypes);
+        p->inputArgumentTypes = NULL;
+        UA_Array_delete(p->inputArguments, p->inputArgumentsSize,
                         &UA_TYPES[UA_TYPES_ARGUMENT]);
-        UA_Array_delete(node->methodNode.outputArguments,
-                        node->methodNode.outputArgumentsSize,
+        p->inputArguments = NULL;
+        p->inputArgumentsSize = 0;
+        UA_Array_delete(p->outputArguments, p->outputArgumentsSize,
                         &UA_TYPES[UA_TYPES_ARGUMENT]);
+        p->outputArguments = NULL;
+        p->outputArgumentsSize = 0;
         break;
+    }
     case UA_NODECLASS_OBJECTTYPE:
         break;
     case UA_NODECLASS_VARIABLE:

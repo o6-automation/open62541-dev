@@ -435,6 +435,25 @@ START_TEST(removeNodeThenFind) {
     ns->releaseNode(ns, nr2);
 } END_TEST
 
+/* UA_Node_copy clears the node if it runs out of memory, and the nodestore then
+ * deletes it */
+START_TEST(clearMethodNodeTwice) {
+    UA_Node *n = ns->newNode(ns, UA_NODECLASS_METHOD);
+    ck_assert_ptr_nonnull(n);
+    UA_MethodNode *m = &n->methodNode;
+    m->inputArguments = (UA_Argument*)UA_Array_new(2, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    m->outputArguments = (UA_Argument*)UA_Array_new(1, &UA_TYPES[UA_TYPES_ARGUMENT]);
+    m->inputArgumentTypes = (const UA_DataType**)UA_calloc(2, sizeof(UA_DataType*));
+    ck_assert(m->inputArguments && m->outputArguments && m->inputArgumentTypes);
+    m->inputArgumentsSize = 2;
+    m->outputArgumentsSize = 1;
+    UA_Node_clear(n);
+    ck_assert(!m->inputArguments && !m->outputArguments && !m->inputArgumentTypes);
+    ck_assert_uint_eq(m->inputArgumentsSize + m->outputArgumentsSize, 0);
+    ns->deleteNode(ns, n);
+}
+END_TEST
+
 static Suite * namespace_suite (void) {
     Suite *s = suite_create ("UA_NodeStore");
 
@@ -469,6 +488,7 @@ static Suite * namespace_suite (void) {
     tcase_add_test (tc_ext, insertAndDeleteNode);
     tcase_add_test (tc_ext, insertDuplicateNode);
     tcase_add_test (tc_ext, getNodeCopy_modifyAndReplace);
+    tcase_add_test (tc_ext, clearMethodNodeTwice);
 #ifdef UA_ENABLE_SUBSCRIPTIONS
     tcase_add_test (tc_ext, nodeCopy_doesNotCopyMonitoredItems);
     tcase_add_test (tc_ext, replaceNode_movesMonitoredItems);
