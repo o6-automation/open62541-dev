@@ -848,43 +848,57 @@ generatePublishedDataSetDataType(UA_Server* server,
 
     memset(dst, 0, sizeof(UA_PublishedDataSetDataType));
 
+    UA_StatusCode res = UA_String_copy(&src->config.name, &dst->name);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+
     UA_PublishedDataItemsDataType *tmp = UA_PublishedDataItemsDataType_new();
-    UA_String_copy(&src->config.name, &dst->name);
+    if(!tmp) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "Allocation memory failed");
+        UA_PublishedDataSetDataType_clear(dst);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    /* Ownership of tmp moves to dst */
+    UA_ExtensionObject_setValue(&dst->dataSetSource, tmp,
+                                &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
+
+    /* Set the array sizes only after the allocation succeeded. Otherwise the
+     * cleanup iterates over a NULL array. */
+    tmp->publishedData = (UA_PublishedVariableDataType*)
+        UA_Array_new(src->fieldSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
+    if(tmp->publishedData == NULL) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "Allocation memory failed");
+        UA_PublishedDataSetDataType_clear(dst);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
+    tmp->publishedDataSize = src->fieldSize;
+
+    dst->dataSetMetaData.fields = (UA_FieldMetaData*)
+        UA_Array_new(src->fieldSize, &UA_TYPES[UA_TYPES_FIELDMETADATA]);
+    if(dst->dataSetMetaData.fields == NULL) {
+        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "Allocation memory failed");
+        UA_PublishedDataSetDataType_clear(dst);
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     dst->dataSetMetaData.fieldsSize = src->fieldSize;
 
     size_t index = 0;
-    tmp->publishedDataSize = src->fieldSize;
-    tmp->publishedData = (UA_PublishedVariableDataType*)
-        UA_Array_new(tmp->publishedDataSize, &UA_TYPES[UA_TYPES_PUBLISHEDVARIABLEDATATYPE]);
-    if(tmp->publishedData == NULL) {
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "Allocation memory failed");
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
-    dst->dataSetMetaData.fields = (UA_FieldMetaData*)
-        UA_Array_new(dst->dataSetMetaData.fieldsSize, &UA_TYPES[UA_TYPES_FIELDMETADATA]);
-    if(dst->dataSetMetaData.fields == NULL) {
-        UA_free(tmp->publishedData);
-        UA_LOG_ERROR(server->config.logging, UA_LOGCATEGORY_SERVER, "Allocation memory failed");
-        return UA_STATUSCODE_BADOUTOFMEMORY;
-    }
-
     UA_DataSetField *dsf, *dsf_tmp = NULL;
     TAILQ_FOREACH_SAFE(dsf ,&src->fields, listEntry, dsf_tmp) {
-        UA_String_copy(&dsf->config.field.variable.fieldNameAlias,
-                       &dst->dataSetMetaData.fields[index].name);
-        UA_PublishedVariableDataType_copy(&dsf->config.field.variable.publishParameters,
-                                          &tmp->publishedData[index]);
-        UA_ConfigurationVersionDataType_copy(&dsf->config.field.variable.configurationVersion,
-                                             &dst->dataSetMetaData.configurationVersion);
+        res |= UA_String_copy(&dsf->config.field.variable.fieldNameAlias,
+                              &dst->dataSetMetaData.fields[index].name);
+        res |= UA_PublishedVariableDataType_copy(&dsf->config.field.variable.publishParameters,
+                                                 &tmp->publishedData[index]);
+        res |= UA_ConfigurationVersionDataType_copy(&dsf->config.field.variable.configurationVersion,
+                                                    &dst->dataSetMetaData.configurationVersion);
         dst->dataSetMetaData.fields[index].fieldFlags =
             dsf->config.field.variable.promotedField;
         index++;
     }
-    UA_ExtensionObject_setValue(&dst->dataSetSource, tmp,
-                                &UA_TYPES[UA_TYPES_PUBLISHEDDATAITEMSDATATYPE]);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_PublishedDataSetDataType_clear(dst);
 
-    return UA_STATUSCODE_GOOD;
+    return res;
 }
 
 static UA_StatusCode

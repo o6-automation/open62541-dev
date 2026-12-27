@@ -27,6 +27,11 @@ static void setup(void) {
 }
 
 static void teardown(void) {
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    /* A failed assertion can leave the test before the hooks are reset */
+    UA_mallocSingleton = malloc;
+    UA_callocSingleton = calloc;
+#endif
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -188,6 +193,92 @@ START_TEST(ConfigurationWithStrictCalloc) {
     ck_assert_uint_gt(savedConfiguration.length, 0);
     UA_ByteString_clear(&savedConfiguration);
 } END_TEST
+
+/* Counts down to the allocation that fails. Zero disables the failure, so only
+ * a single allocation fails. */
+static size_t allocationsUntilFailure = 0;
+
+static UA_Boolean
+allocationFails(void) {
+    return (allocationsUntilFailure > 0 && --allocationsUntilFailure == 0);
+}
+
+static void *
+mallocFailingOnce(size_t size) {
+    return allocationFails() ? NULL : malloc(size);
+}
+
+static void *
+callocFailingOnce(size_t nelem, size_t elsize) {
+    return allocationFails() ? NULL : calloc(nelem, elsize);
+}
+
+static UA_StatusCode
+saveConfiguration(UA_ByteString *savedConfiguration) {
+    UA_ByteString_init(savedConfiguration);
+    lockServer(server);
+    UA_StatusCode retVal =
+        UA_PubSubManager_getEncodedPubSubConfiguration(server, savedConfiguration);
+    unlockServer(server);
+    return retVal;
+}
+
+/* Fail every allocation of the export once. The export has to report the error
+ * and must neither crash nor return an incomplete configuration. */
+static void
+saveWithFailingAllocations(void) {
+    UA_ByteString expected;
+    ck_assert_int_eq(saveConfiguration(&expected), UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(expected.length, 0);
+
+    size_t failed = 0;
+    while(true) {
+        UA_ByteString savedConfiguration;
+        allocationsUntilFailure = failed + 1;
+        UA_mallocSingleton = mallocFailingOnce;
+        UA_callocSingleton = callocFailingOnce;
+        UA_StatusCode retVal = saveConfiguration(&savedConfiguration);
+        UA_mallocSingleton = malloc;
+        UA_callocSingleton = calloc;
+
+        /* All allocations succeeded. The sweep is complete. */
+        if(allocationsUntilFailure > 0) {
+            allocationsUntilFailure = 0;
+            ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+            ck_assert(UA_ByteString_equal(&savedConfiguration, &expected));
+            UA_ByteString_clear(&savedConfiguration);
+            break;
+        }
+
+        failed++;
+        ck_assert_msg(retVal == UA_STATUSCODE_BADOUTOFMEMORY,
+                      "Allocation %u failed, but the export returned %s",
+                      (unsigned)failed, UA_StatusCode_name(retVal));
+        UA_ByteString_clear(&savedConfiguration);
+    }
+
+    ck_assert_uint_gt(failed, 0);
+    UA_ByteString_clear(&expected);
+}
+
+START_TEST(SavePublisherWithFailingAllocations) {
+    UA_ByteString publisherConfiguration =
+        loadFile("../../tests/pubsub/check_publisher_configuration.bin");
+    ck_assert(publisherConfiguration.length > 0);
+    lockServer(server);
+    UA_StatusCode retVal =
+        UA_PubSubManager_loadPubSubConfigFromByteString(server, publisherConfiguration);
+    unlockServer(server);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&publisherConfiguration);
+
+    saveWithFailingAllocations();
+} END_TEST
+
+START_TEST(SaveSubscriberWithFailingAllocations) {
+    loadSubscriberOnlyConfiguration();
+    saveWithFailingAllocations();
+} END_TEST
 #endif
 
 int main(void) {
@@ -198,6 +289,8 @@ int main(void) {
     tcase_add_test(tc_pubsub_file_configuration, SaveSubscriberOnlyConfiguration);
 #ifdef UA_ENABLE_MALLOC_SINGLETON
     tcase_add_test(tc_pubsub_file_configuration, ConfigurationWithStrictCalloc);
+    tcase_add_test(tc_pubsub_file_configuration, SavePublisherWithFailingAllocations);
+    tcase_add_test(tc_pubsub_file_configuration, SaveSubscriberWithFailingAllocations);
 #endif
 
     Suite *s = suite_create("PubSub file configuration");
