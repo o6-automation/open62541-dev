@@ -3047,6 +3047,15 @@ START_TEST(conditionRefresh_noEventItems) {
                       UA_STATUSCODE_BADNOTHINGTODO);
     ck_assert_uint_eq(callConditionRefresh(session, subscriptionId + 1),
                       UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
+
+    /* ConditionRefresh2 needs an event MonitoredItem */
+    UA_UInt32 monitoredItemId = 1;
+    UA_Variant input[2];
+    UA_Variant_setScalar(&input[0], &subscriptionId, &UA_TYPES[UA_TYPES_UINT32]);
+    UA_Variant_setScalar(&input[1], &monitoredItemId, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(callMethod(session, UA_NODEID_NUMERIC(0, UA_NS0ID_CONDITIONTYPE),
+                                 UA_NS0ID_CONDITIONTYPE_CONDITIONREFRESH2, 2, input),
+                      UA_STATUSCODE_BADMONITOREDITEMIDINVALID);
     ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
                       UA_STATUSCODE_GOOD);
     acDriver_ac->deleteCondition(acDriver_ac, cond, source);

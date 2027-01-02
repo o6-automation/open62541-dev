@@ -2182,7 +2182,7 @@ refresh2MethodCallback(UA_Server *server, const UA_NodeId *sessionId,
 
     UA_ACMonitoredItemTarget *target =
         getMonitoredItemTarget(acd, sessionId, subscriptionId, monitoredItemId);
-    if(!target)
+    if(!target || target->attributeId != UA_ATTRIBUTEID_EVENTNOTIFIER)
         return UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
 
     // TODO when there are a lot of monitoreditems (not only events)?
