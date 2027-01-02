@@ -303,6 +303,7 @@ findAlarmsConditionsDriver(UA_Server *server) {
     return NULL;
 }
 
+/* The Session is not compared if the sessionId is NULL */
 static UA_ACMonitoredItemTarget *
 getMonitoredItemTarget(AlarmsConditionsDriver *acd, const UA_NodeId *sessionId,
                        UA_UInt32 subscriptionId, UA_UInt32 monitoredItemId) {
@@ -313,7 +314,7 @@ getMonitoredItemTarget(AlarmsConditionsDriver *acd, const UA_NodeId *sessionId,
     LIST_FOREACH(target, &acd->monitoredItemTargets, listEntry) {
         if(!target->deleted && target->subscriptionId == subscriptionId &&
            target->monitoredItemId == monitoredItemId &&
-           UA_NodeId_equal(&target->sessionId, sessionId))
+           (!sessionId || UA_NodeId_equal(&target->sessionId, sessionId)))
             return target;
     }
     return NULL;
@@ -421,8 +422,10 @@ AlarmsConditionsDriver_notification(UA_Driver *drv, UA_ApplicationNotificationTy
     if(!sessionId || !subscriptionId || !monitoredItemId)
         return;
 
+    /* The SubscriptionId is unique in the server. A detached Subscription has no
+     * Session when its MonitoredItems are deleted. */
     UA_ACMonitoredItemTarget *target =
-        getMonitoredItemTarget(acd, sessionId, *subscriptionId, *monitoredItemId);
+        getMonitoredItemTarget(acd, NULL, *subscriptionId, *monitoredItemId);
 
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_DELETED) {
         removeMonitoredItemTarget(acd, target);

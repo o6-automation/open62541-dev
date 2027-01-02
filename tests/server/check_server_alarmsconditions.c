@@ -2973,6 +2973,39 @@ START_TEST(conditionRefresh_transferredSubscription) {
     acDriver_ac->deleteCondition(acDriver_ac, cond, source);
 } END_TEST
 
+/* The refresh targets are also removed if the Subscription has no Session */
+START_TEST(conditionRefresh_detachedSubscription) {
+    /* The first condition registers the method callbacks */
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createTestCondition(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE),
+        "DetachedCondition", source);
+
+    /* The Session times out and leaves the Subscription behind */
+    UA_Session *session = createTestSession("operator");
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+    UA_NodeId oldSessionId;
+    ck_assert_uint_eq(UA_NodeId_copy(&session->sessionId, &oldSessionId),
+                      UA_STATUSCODE_GOOD);
+    lockServer(server_ac);
+    UA_Session_remove(server_ac, session, UA_SHUTDOWNREASON_TIMEOUT);
+    ck_assert(UA_Server_deleteOldestDetachedSubscription(server_ac));
+    unlockServer(server_ac);
+
+    /* Use the old SessionId to look for a remaining target */
+    session = createTestSession("operator");
+    UA_NodeId newSessionId = session->sessionId;
+    session->sessionId = oldSessionId;
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId),
+                      UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
+    session->sessionId = newSessionId;
+    UA_NodeId_clear(&oldSessionId);
+
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+    acDriver_ac->deleteCondition(acDriver_ac, cond, source);
+} END_TEST
+
 /* ConditionRefresh on a Subscription without event MonitoredItems has nothing
  * to do (Part 9, 5.5.7) */
 START_TEST(conditionRefresh_noEventItems) {
@@ -3244,6 +3277,7 @@ int main(void) {
 #endif
     tcase_add_loop_test(tc_call, conditionRefresh_deleteDuringEvent, 0, 3);
     tcase_add_test(tc_call, conditionRefresh_transferredSubscription);
+    tcase_add_test(tc_call, conditionRefresh_detachedSubscription);
     tcase_add_test(tc_call, conditionRefresh_noEventItems);
 #endif
     tcase_add_checked_fixture(tc_call, setup, teardown);
