@@ -2973,6 +2973,32 @@ START_TEST(conditionRefresh_transferredSubscription) {
     acDriver_ac->deleteCondition(acDriver_ac, cond, source);
 } END_TEST
 
+/* The application writes only a StatusCode and no value */
+START_TEST(conditionFields_writeWithoutValue) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId cond = createTestCondition(
+        server_ac, UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE),
+        "NoValueCondition", source);
+    char *fields[5] = {"EnabledState", "AckedState", "ConfirmedState",
+                       "ActiveState", "Severity"};
+    UA_QualifiedName path[2] = {UA_QUALIFIEDNAME(0, fields[_i]),
+                                UA_QUALIFIEDNAME(0, "Id")};
+    UA_BrowsePathResult bpr =
+        UA_Server_browseSimplifiedBrowsePath(server_ac, cond, (_i == 4) ? 1 : 2, path);
+    ck_assert_uint_eq(bpr.statusCode, UA_STATUSCODE_GOOD);
+
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    wv.nodeId = bpr.targets[0].targetId.nodeId;
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    wv.value.hasStatus = true;
+    wv.value.status = UA_STATUSCODE_BADNOTCONNECTED;
+    ck_assert_uint_eq(UA_Server_write(server_ac, &wv), UA_STATUSCODE_GOOD);
+    UA_BrowsePathResult_clear(&bpr);
+    ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, cond, source),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
 /* The refresh targets are also removed if the Subscription has no Session */
 START_TEST(conditionRefresh_detachedSubscription) {
     /* The first condition registers the method callbacks */
@@ -3298,6 +3324,7 @@ int main(void) {
     tcase_add_test(tc_fields, setConditionVariableFieldProperty_test);
     tcase_add_test(tc_fields, setConditionField_multipleFields);
     tcase_add_test(tc_fields, addConditionOptionalField_test);
+    tcase_add_loop_test(tc_fields, conditionFields_writeWithoutValue, 0, 5);
 #endif
     tcase_add_checked_fixture(tc_fields, setup, teardown);
     suite_add_tcase(s, tc_fields);

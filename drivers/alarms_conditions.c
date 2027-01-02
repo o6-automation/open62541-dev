@@ -1172,7 +1172,8 @@ afterWriteCallbackEnabledStateChange(UA_Server *server,
                                      const UA_NodeId *nodeId, void *nodeContext,
                                      const UA_NumericRange *range, const UA_DataValue *data) {
     AlarmsConditionsDriver *acd = findAlarmsConditionsDriver(server);
-    if(!acd)
+    /* Nothing to do if only a StatusCode or timestamp was written */
+    if(!acd || !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_BOOLEAN]))
         return;
 
     /* Callback for change in EnabledState/Id property.
@@ -1374,6 +1375,10 @@ afterWriteCallbackAckedStateChange(UA_Server *server,
     if(!acd || acd->methodWritesStateId)
         return;
 
+    /* Nothing to do if only a StatusCode or timestamp was written */
+    if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_BOOLEAN]))
+        return;
+
     /* Get the AckedState NodeId then The Condition NodeId */
     UA_NodeId twoStateVariableNode;
     UA_StatusCode res = getFieldParentNodeId(server, nodeId, &twoStateVariableNode);
@@ -1436,6 +1441,10 @@ afterWriteCallbackConfirmedStateChange(UA_Server *server,
     if(!acd || acd->methodWritesStateId)
         return;
 
+    /* Nothing to do if only a StatusCode or timestamp was written */
+    if(!UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_BOOLEAN]))
+        return;
+
     UA_Variant value;
     UA_NodeId twoStateVariableNode;
     UA_StatusCode res = getFieldParentNodeId(server, nodeId, &twoStateVariableNode);
@@ -1492,7 +1501,8 @@ afterWriteCallbackActiveStateChange(UA_Server *server,
                                     const UA_NodeId *nodeId, void *nodeContext,
                                     const UA_NumericRange *range, const UA_DataValue *data) {
     AlarmsConditionsDriver *acd = findAlarmsConditionsDriver(server);
-    if(!acd)
+    /* Nothing to do if only a StatusCode or timestamp was written */
+    if(!acd || !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_BOOLEAN]))
         return;
 
     UA_Variant value;
@@ -1637,7 +1647,8 @@ afterWriteCallbackSeverityChange(UA_Server *server,
                                  const UA_NodeId *nodeId, void *nodeContext,
                                  const UA_NumericRange *range, const UA_DataValue *data) {
     AlarmsConditionsDriver *acd = findAlarmsConditionsDriver(server);
-    if(!acd)
+    /* Nothing to do if only a StatusCode or timestamp was written */
+    if(!acd || !UA_Variant_hasScalarType(&data->value, &UA_TYPES[UA_TYPES_UINT16]))
         return;
 
     UA_Variant value;
