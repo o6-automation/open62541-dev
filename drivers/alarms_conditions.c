@@ -1591,6 +1591,12 @@ afterWriteCallbackActiveStateChange(UA_Server *server,
     }
 
     if(!active && lastActiveState != activeState) {
+        /* Update the list before writing the fields. The application can delete
+         * the Condition when it is called for the audit events. */
+        cond->lastActiveState = activeState;
+        cond->activeState = UA_INACTIVE;
+        cond->isLimitAlarm = isLimitalarm;
+
         /* Set ActiveState text to (Inactive) */
         UA_LocalizedText text = UA_LOCALIZEDTEXT(LOCALE, INACTIVE_TEXT);
         UA_Variant_setScalar(&value, &text, &UA_TYPES[UA_TYPES_LOCALIZEDTEXT]);
@@ -1609,10 +1615,6 @@ afterWriteCallbackActiveStateChange(UA_Server *server,
         CONDITION_ASSERT_RETURN_VOID_ACD(acd, res, "Set deactivating Time failed",
                                      UA_NodeId_clear(&conditionNode);
                                      UA_NodeId_clear(&conditionSource););
-
-        cond->lastActiveState = activeState;
-        cond->activeState = UA_INACTIVE;
-        cond->isLimitAlarm = isLimitalarm;
         UA_NodeId_clear(&conditionSource);
         UA_NodeId_clear(&conditionNode);
     }
@@ -1666,6 +1668,11 @@ afterWriteCallbackSeverityChange(UA_Server *server,
     else
         message = UA_LOCALIZEDTEXT(LOCALE, SEVERITY_DECREASED_MESSAGE);
 
+    /* Update the list before writing the fields. The application can delete the
+     * Condition when it is called for the audit events. */
+    cond->lastSeverity = *(UA_UInt16 *)data->value.data;
+    cond->lastSeveritySourceTimeStamp = data->sourceTimestamp;
+
     /* Set LastSeverity */
     UA_Variant_setScalar(&value, &lastSeverity, &UA_TYPES[UA_TYPES_UINT16]);
     res = setConditionField(&acd->driver, condition, &value, fieldLastSeverityQN);
@@ -1681,10 +1688,6 @@ afterWriteCallbackSeverityChange(UA_Server *server,
     CONDITION_ASSERT_RETURN_VOID_ACD(acd, res, "Set LastSeverity SourceTimestamp failed",
                                  UA_NodeId_clear(&condition);
                                  UA_NodeId_clear(&conditionSource););
-
-    /* Update lastSeverity in list */
-    cond->lastSeverity = *(UA_UInt16 *)data->value.data;
-    cond->lastSeveritySourceTimeStamp = data->sourceTimestamp;
 
     /* Set Time (Time of Value Change) */
     UA_DateTime severityTime = data->sourceTimestamp;

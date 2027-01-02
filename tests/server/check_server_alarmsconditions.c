@@ -2758,12 +2758,12 @@ deleteInCallback(UA_Server *server, UA_AccessControl *ac,
 }
 
 static void
-setEnabledState(const UA_NodeId cond, UA_Boolean enabled) {
+setStateId(const UA_NodeId cond, const char *field, UA_Boolean id) {
     UA_Variant value;
-    UA_Variant_setScalar(&value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_Variant_setScalar(&value, &id, &UA_TYPES[UA_TYPES_BOOLEAN]);
     UA_StatusCode res =
         acDriver_ac->setConditionVariableFieldProperty(acDriver_ac, cond, &value,
-                                                       UA_QUALIFIEDNAME(0, "EnabledState"),
+                                                       UA_QUALIFIEDNAME(0, (char*)(uintptr_t)field),
                                                        UA_QUALIFIEDNAME(0, "Id"));
     ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
 }
@@ -2779,7 +2779,7 @@ START_TEST(deleteCondition_duringEvent) {
     UA_Session *session = createTestSession(NULL);
     createTestSubscription(session, true);
     if(_i == 2)
-        setEnabledState(cond, false);
+        setStateId(cond, "EnabledState", false);
 
     deleteDuringEvent = cond;
     closeSessionDuringEvent = false;
@@ -2792,7 +2792,7 @@ START_TEST(deleteCondition_duringEvent) {
         ck_assert_uint_gt(eventId.length, 0);
         UA_ByteString_clear(&eventId);
     } else {
-        setEnabledState(cond, _i == 2);
+        setStateId(cond, "EnabledState", _i == 2);
     }
     ac->allowReceiveEvents = NULL;
     ck_assert_uint_eq(alarmEvents, 1);
@@ -2806,6 +2806,61 @@ START_TEST(deleteCondition_duringEvent) {
     ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
                       UA_STATUSCODE_GOOD);
 } END_TEST
+
+#ifdef UA_ENABLE_AUDITING
+static UA_Boolean
+deleteInAuditCallback(UA_Server *server, UA_AccessControl *ac,
+                      const UA_NodeId *sessionId, void *sessionContext,
+                      const UA_NodeId *sourceNodeId, const UA_NodeId *typeNodeId) {
+    UA_NodeId auditType = UA_NODEID_NUMERIC(0, UA_NS0ID_AUDITWRITEUPDATEEVENTTYPE);
+    if(!UA_NodeId_equal(typeNodeId, &auditType) || ++alarmEvents != 2)
+        return true;
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, deleteDuringEvent, source),
+                      UA_STATUSCODE_GOOD);
+    return true;
+}
+
+/* The application deletes a Condition in the audit event for the second field
+ * that the driver writes, when the Severity changes (0) and when the alarm
+ * becomes inactive (1) */
+START_TEST(deleteCondition_duringAuditEvent) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType, "AuditCondition", source);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+    UA_ByteString_clear(&eventId);
+    UA_Session *session = createTestSession(NULL);
+    createTestSubscription(session, true);
+    if(_i == 1)
+        setStateId(cond, "ActiveState", true);
+
+    deleteDuringEvent = cond;
+    alarmEvents = 0;
+    UA_ServerConfig *config = UA_Server_getConfig(server_ac);
+    config->auditingEnabled = true;
+    config->auditWriteUpdateEnabled = true;
+    config->accessControl.allowReceiveEvents = deleteInAuditCallback;
+    if(_i == 0) {
+        UA_UInt16 severity = 500;
+        UA_Variant value;
+        UA_Variant_setScalar(&value, &severity, &UA_TYPES[UA_TYPES_UINT16]);
+        ck_assert_uint_eq(acDriver_ac->setConditionField(acDriver_ac, cond, &value,
+                                                         UA_QUALIFIEDNAME(0, "Severity")),
+                          UA_STATUSCODE_GOOD);
+    } else {
+        setStateId(cond, "ActiveState", false);
+    }
+    config->accessControl.allowReceiveEvents = NULL;
+    config->auditingEnabled = false;
+    ck_assert_uint_ge(alarmEvents, 2);
+
+    ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, cond, source),
+                      UA_STATUSCODE_BADNOTFOUND);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+#endif
 
 /* The refresh continues with the remaining Conditions and MonitoredItems */
 START_TEST(conditionRefresh_deleteDuringEvent) {
@@ -3184,6 +3239,9 @@ int main(void) {
     tcase_add_test(tc_call, conditionRefresh_keepsEventId);
     tcase_add_test(tc_call, conditionEvents_accessControl);
     tcase_add_loop_test(tc_call, deleteCondition_duringEvent, 0, 3);
+#ifdef UA_ENABLE_AUDITING
+    tcase_add_loop_test(tc_call, deleteCondition_duringAuditEvent, 0, 2);
+#endif
     tcase_add_loop_test(tc_call, conditionRefresh_deleteDuringEvent, 0, 3);
     tcase_add_test(tc_call, conditionRefresh_transferredSubscription);
     tcase_add_test(tc_call, conditionRefresh_noEventItems);
