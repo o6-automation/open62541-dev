@@ -2737,6 +2737,116 @@ START_TEST(conditionEvents_accessControl) {
     acDriver_ac->deleteCondition(acDriver_ac, cond, source);
 } END_TEST
 
+/* Deletes a Condition or closes the Session during the first alarm event */
+static UA_NodeId deleteDuringEvent;
+static UA_Boolean closeSessionDuringEvent;
+static size_t alarmEvents;
+
+static UA_Boolean
+deleteInCallback(UA_Server *server, UA_AccessControl *ac,
+                 const UA_NodeId *sessionId, void *sessionContext,
+                 const UA_NodeId *sourceNodeId, const UA_NodeId *typeNodeId) {
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    if(!UA_NodeId_equal(typeNodeId, &alarmType) || alarmEvents++ > 0)
+        return true;
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_StatusCode res = (closeSessionDuringEvent) ?
+        UA_Server_closeSession(server, sessionId) :
+        acDriver_ac->deleteCondition(acDriver_ac, deleteDuringEvent, source);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    return true;
+}
+
+static void
+setEnabledState(const UA_NodeId cond, UA_Boolean enabled) {
+    UA_Variant value;
+    UA_Variant_setScalar(&value, &enabled, &UA_TYPES[UA_TYPES_BOOLEAN]);
+    UA_StatusCode res =
+        acDriver_ac->setConditionVariableFieldProperty(acDriver_ac, cond, &value,
+                                                       UA_QUALIFIEDNAME(0, "EnabledState"),
+                                                       UA_QUALIFIEDNAME(0, "Id"));
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+}
+
+/* The application deletes a Condition while its event is created: triggered (0)
+ * or from disabling (1) and enabling (2) the Condition */
+START_TEST(deleteCondition_duringEvent) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId cond = createTestCondition(server_ac, alarmType, "DeleteCondition", source);
+    UA_ByteString eventId = triggerRetainedCondition(cond, source);
+    UA_ByteString_clear(&eventId);
+    UA_Session *session = createTestSession(NULL);
+    createTestSubscription(session, true);
+    if(_i == 2)
+        setEnabledState(cond, false);
+
+    deleteDuringEvent = cond;
+    closeSessionDuringEvent = false;
+    alarmEvents = 0;
+    UA_AccessControl *ac = &UA_Server_getConfig(server_ac)->accessControl;
+    ac->allowReceiveEvents = deleteInCallback;
+    if(_i == 0) {
+        ck_assert_uint_eq(acDriver_ac->triggerConditionEvent(acDriver_ac, cond, source, &eventId),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_gt(eventId.length, 0);
+        UA_ByteString_clear(&eventId);
+    } else {
+        setEnabledState(cond, _i == 2);
+    }
+    ac->allowReceiveEvents = NULL;
+    ck_assert_uint_eq(alarmEvents, 1);
+
+    /* The Condition is gone and the source can be used again */
+    ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, cond, source),
+                      UA_STATUSCODE_BADNOTFOUND);
+    cond = createTestCondition(server_ac, alarmType, "DeleteCondition", source);
+    ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, cond, source),
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                      UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* The refresh continues with the remaining Conditions and MonitoredItems */
+START_TEST(conditionRefresh_deleteDuringEvent) {
+    UA_NodeId source = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    UA_NodeId alarmType = UA_NODEID_NUMERIC(0, UA_NS0ID_ALARMCONDITIONTYPE);
+    UA_NodeId conds[2];
+    conds[0] = createTestCondition(server_ac, alarmType, "RefreshCondition0", source);
+    conds[1] = createTestCondition(server_ac, alarmType, "RefreshCondition1", source);
+    for(size_t i = 0; i < 2; i++) {
+        UA_ByteString eventId = triggerRetainedCondition(conds[i], source);
+        UA_ByteString_clear(&eventId);
+    }
+    UA_Session *session = createTestSession(NULL);
+    UA_UInt32 subscriptionId = createTestSubscription(session, true);
+
+    /* Delete either of the two Conditions or close the Session */
+    closeSessionDuringEvent = (_i == 2);
+    deleteDuringEvent = closeSessionDuringEvent ? UA_NODEID_NULL : conds[_i];
+    alarmEvents = 0;
+    UA_AccessControl *ac = &UA_Server_getConfig(server_ac)->accessControl;
+    ac->allowReceiveEvents = deleteInCallback;
+    ck_assert_uint_eq(callConditionRefresh(session, subscriptionId), UA_STATUSCODE_GOOD);
+    ac->allowReceiveEvents = NULL;
+
+    if(!closeSessionDuringEvent) {
+        /* The newest Condition comes first. There is no event for a Condition
+         * that was deleted before its turn. */
+        ck_assert_uint_eq(alarmEvents, (_i == 0) ? 1 : 2);
+        ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, conds[_i], source),
+                          UA_STATUSCODE_BADNOTFOUND);
+        ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, conds[1 - _i], source),
+                          UA_STATUSCODE_GOOD);
+        ck_assert_uint_eq(UA_Server_closeSession(server_ac, &session->sessionId),
+                          UA_STATUSCODE_GOOD);
+        return;
+    }
+    for(size_t i = 0; i < 2; i++)
+        ck_assert_uint_eq(acDriver_ac->deleteCondition(acDriver_ac, conds[i], source),
+                          UA_STATUSCODE_GOOD);
+} END_TEST
+
 /* ConditionRefresh follows a Subscription to the Session it is transferred to.
  * The refresh targets are removed with the MonitoredItems. */
 START_TEST(conditionRefresh_transferredSubscription) {
@@ -3073,6 +3183,8 @@ int main(void) {
     tcase_add_loop_test(tc_call, conditionRefresh_acceptsIntegerId, 0, 4);
     tcase_add_test(tc_call, conditionRefresh_keepsEventId);
     tcase_add_test(tc_call, conditionEvents_accessControl);
+    tcase_add_loop_test(tc_call, deleteCondition_duringEvent, 0, 3);
+    tcase_add_loop_test(tc_call, conditionRefresh_deleteDuringEvent, 0, 3);
     tcase_add_test(tc_call, conditionRefresh_transferredSubscription);
     tcase_add_test(tc_call, conditionRefresh_noEventItems);
 #endif

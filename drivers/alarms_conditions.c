@@ -64,6 +64,7 @@ typedef struct UA_Condition {
     UA_ActiveState activeState;
     UA_Boolean isLimitAlarm;
     UA_Boolean deleting;
+    UA_Boolean deleted; /* Freed after the current event */
 } UA_Condition;
 
 /* A ConditionSource can have multiple Conditions. */
@@ -80,6 +81,7 @@ typedef struct UA_ACMonitoredItemTarget {
     UA_UInt32 monitoredItemId;
     UA_NodeId itemToMonitorId;
     UA_UInt32 attributeId;
+    UA_Boolean deleted; /* Freed after the current event */
 } UA_ACMonitoredItemTarget;
 
 typedef struct ACReference {
@@ -107,6 +109,11 @@ typedef struct AlarmsConditionsDriver {
      * ConfirmedState/Id. The method runs the state transition itself, so the
      * after-write callback of the Id has nothing to do. */
     UA_Boolean methodWritesStateId;
+
+    /* Creating an event calls into the application, which can delete Conditions
+     * and close Sessions. In the meantime, deleted entries stay in the lists. */
+    size_t eventDepth;
+    UA_Boolean hasDeletedEntries;
 } AlarmsConditionsDriver;
 
 #define UA_DRIVER_ALARMS_CONDITIONS_NAME "alarms-conditions"
@@ -304,7 +311,7 @@ getMonitoredItemTarget(AlarmsConditionsDriver *acd, const UA_NodeId *sessionId,
 
     UA_ACMonitoredItemTarget *target;
     LIST_FOREACH(target, &acd->monitoredItemTargets, listEntry) {
-        if(target->subscriptionId == subscriptionId &&
+        if(!target->deleted && target->subscriptionId == subscriptionId &&
            target->monitoredItemId == monitoredItemId &&
            UA_NodeId_equal(&target->sessionId, sessionId))
             return target;
@@ -347,9 +354,15 @@ upsertMonitoredItemTarget(AlarmsConditionsDriver *acd, UA_ACMonitoredItemTarget 
 }
 
 static void
-removeMonitoredItemTarget(UA_ACMonitoredItemTarget *target) {
+removeMonitoredItemTarget(AlarmsConditionsDriver *acd,
+                          UA_ACMonitoredItemTarget *target) {
     if(!target)
         return;
+    if(acd->eventDepth > 0) {
+        target->deleted = true;
+        acd->hasDeletedEntries = true;
+        return;
+    }
     UA_NodeId_clear(&target->sessionId);
     UA_NodeId_clear(&target->itemToMonitorId);
     LIST_REMOVE(target, listEntry);
@@ -412,7 +425,7 @@ AlarmsConditionsDriver_notification(UA_Driver *drv, UA_ApplicationNotificationTy
         getMonitoredItemTarget(acd, sessionId, *subscriptionId, *monitoredItemId);
 
     if(type == UA_APPLICATIONNOTIFICATIONTYPE_MONITOREDITEM_DELETED) {
-        removeMonitoredItemTarget(target);
+        removeMonitoredItemTarget(acd, target);
         return;
     }
 
@@ -455,7 +468,7 @@ getCondition(AlarmsConditionsDriver *acd, const UA_NodeId *sourceId,
 
     UA_Condition *c;
     LIST_FOREACH(c, &cs->conditions, listEntry) {
-        if(UA_NodeId_equal(&c->conditionId, conditionId))
+        if(!c->deleted && UA_NodeId_equal(&c->conditionId, conditionId))
             return c;
     }
     return NULL;
@@ -479,6 +492,53 @@ deleteConditionState(UA_Condition *cond) {
     UA_NodeId_clear(&cond->conditionType);
     LIST_REMOVE(cond, listEntry);
     UA_free(cond);
+}
+
+static void
+removeCondition(AlarmsConditionsDriver *acd, UA_ConditionSource *source,
+                UA_Condition *cond) {
+    if(acd->eventDepth > 0) {
+        cond->deleted = true;
+        acd->hasDeletedEntries = true;
+        return;
+    }
+    deleteConditionState(cond);
+    if(LIST_EMPTY(&source->conditions)) {
+        UA_NodeId_clear(&source->conditionSourceId);
+        LIST_REMOVE(source, listEntry);
+        UA_free(source);
+    }
+}
+
+/* Call before entries of the lists are used across the creation of an event */
+static void
+beginEvents(AlarmsConditionsDriver *acd) {
+    acd->eventDepth++;
+}
+
+/* Free the entries that were deleted in the meantime */
+static void
+endEvents(AlarmsConditionsDriver *acd) {
+    acd->eventDepth--;
+    if(acd->eventDepth > 0 || !acd->hasDeletedEntries)
+        return;
+    acd->hasDeletedEntries = false;
+
+    UA_ConditionSource *source, *tmp_source;
+    LIST_FOREACH_SAFE(source, &acd->conditionSources, listEntry, tmp_source) {
+        /* Removing the last Condition frees the source */
+        UA_Condition *cond, *tmp_cond;
+        LIST_FOREACH_SAFE(cond, &source->conditions, listEntry, tmp_cond) {
+            if(cond->deleted)
+                removeCondition(acd, source, cond);
+        }
+    }
+
+    UA_ACMonitoredItemTarget *target, *tmp_target;
+    LIST_FOREACH_SAFE(target, &acd->monitoredItemTargets, listEntry, tmp_target) {
+        if(target->deleted)
+            removeMonitoredItemTarget(acd, target);
+    }
 }
 
 static UA_StatusCode
@@ -607,6 +667,8 @@ callConditionTwoStateVariableCallback(AlarmsConditionsDriver *acd, const UA_Node
 
     UA_Condition *cond;
     LIST_FOREACH(cond, &source->conditions, listEntry) {
+        if(cond->deleted)
+            continue;
         if(UA_NodeId_equal(&cond->conditionId, condition)) {
             return getConditionTwoStateVariableCallback(acd, condition, cond,
                                                         removeBranch, callbackType);
@@ -757,6 +819,8 @@ getConditionBranchNodeId(AlarmsConditionsDriver *acd, const UA_ByteString *event
         /* Get Condition Entry */
         UA_Condition *cond;
         LIST_FOREACH(cond, &source->conditions, listEntry) {
+            if(cond->deleted)
+                continue;
             /* Get Branch Entry*/
             UA_ConditionBranch *branch;
             LIST_FOREACH(branch, &cond->conditionBranches, listEntry) {
@@ -975,11 +1039,14 @@ triggerConditionEvent(UA_AlarmConditionsDriver *driver,
 
     /* Trigger the event for Condition*/
     //Condition Nodes should not be deleted after triggering the event
+    beginEvents(acd);
     UA_StatusCode res = UA_Server_createEventEx(server, &ed, &eventId);
-    CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Triggering condition event failed",);
+    CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Triggering condition event failed",
+                                       endEvents(acd););
 
     /* Update list */
     res = updateConditionLastEventId(acd, cond, &eventId);
+    endEvents(acd);
     if(outEventId)
         *outEventId = eventId;
     else
@@ -1136,13 +1203,17 @@ afterWriteCallbackEnabledStateChange(UA_Server *server,
 
     if(false == (*((UA_Boolean *)data->value.data))) {
         /* Disable all branches and update list */
+        beginEvents(acd);
         res = enteringDisabledState(acd, &conditionNode, &conditionSource);
+        endEvents(acd);
         UA_NodeId_clear(&conditionNode);
         CONDITION_ASSERT_RETURN_VOID_ACD(acd, res, "Entering disabled state failed",
                                          UA_NodeId_clear(&conditionSource););
     } else {
         /* Enable all branches and update list */
+        beginEvents(acd);
         res = enteringEnabledState(acd, &conditionNode, &conditionSource);
+        endEvents(acd);
         UA_NodeId_clear(&conditionNode);
         CONDITION_ASSERT_RETURN_VOID_ACD(acd, res, "Entering enabled state failed",
                                          UA_NodeId_clear(&conditionSource););
@@ -2008,6 +2079,8 @@ refreshLogic(UA_Server *server, AlarmsConditionsDriver *acd,
         /* Get Condition Entry */
         UA_Condition *cond;
         LIST_FOREACH(cond, &source->conditions, listEntry) {
+            if(cond->deleted)
+                continue;
             /* Get Branch Entry */
             UA_ConditionBranch *branch;
             LIST_FOREACH(branch, &cond->conditionBranches, listEntry) {
@@ -2096,9 +2169,11 @@ refresh2MethodCallback(UA_Server *server, const UA_NodeId *sessionId,
         return UA_STATUSCODE_BADMONITOREDITEMIDINVALID;
 
     // TODO when there are a lot of monitoreditems (not only events)?
+    beginEvents(acd);
     UA_StatusCode res =
         refreshLogic(server, acd, sessionId, &target->subscriptionId,
                      &target->monitoredItemId, &target->itemToMonitorId);
+    endEvents(acd);
     CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Could not refresh Condition",);
     return UA_STATUSCODE_GOOD;
 }
@@ -2122,9 +2197,10 @@ refreshMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
 
     UA_Boolean subscriptionFound = false;
     UA_Boolean eventItemFound = false;
+    beginEvents(acd);
     UA_ACMonitoredItemTarget *target;
     LIST_FOREACH(target, &acd->monitoredItemTargets, listEntry) {
-        if(target->subscriptionId != subscriptionId ||
+        if(target->deleted || target->subscriptionId != subscriptionId ||
            !UA_NodeId_equal(&target->sessionId, sessionId))
             continue;
 
@@ -2136,8 +2212,10 @@ refreshMethodCallback(UA_Server *server, const UA_NodeId *sessionId,
         UA_StatusCode res =
             refreshLogic(server, acd, sessionId, &target->subscriptionId,
                          &target->monitoredItemId, &target->itemToMonitorId);
-        CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Could not refresh Condition",);
+        CONDITION_ASSERT_RETURN_RETVAL_ACD(acd, res, "Could not refresh Condition",
+                                           endEvents(acd););
     }
+    endEvents(acd);
 
     if(!subscriptionFound)
         return UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID;
@@ -2975,15 +3053,8 @@ deleteCondition(UA_AlarmConditionsDriver *driver, const UA_NodeId condition,
             entry->deleting = false;
         return res;
     }
-    if(entry && entry->deleting) {
-        UA_ConditionSource *source = getConditionSource(acd, &conditionSource);
-        deleteConditionState(entry);
-        if(LIST_EMPTY(&source->conditions)) {
-            UA_NodeId_clear(&source->conditionSourceId);
-            LIST_REMOVE(source, listEntry);
-            UA_free(source);
-        }
-    }
+    if(entry && entry->deleting)
+        removeCondition(acd, getConditionSource(acd, &conditionSource), entry);
     return res;
 }
 
