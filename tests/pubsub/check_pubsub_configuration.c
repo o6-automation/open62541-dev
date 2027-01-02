@@ -26,6 +26,11 @@ static void setup(void) {
 }
 
 static void teardown(void) {
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    /* A failed assertion can leave the test before the hooks are reset */
+    UA_mallocSingleton = malloc;
+    UA_callocSingleton = calloc;
+#endif
     UA_Server_run_shutdown(server);
     UA_Server_delete(server);
 }
@@ -179,6 +184,84 @@ START_TEST(SaveConfigurationWithEmptyComponents) {
     UA_ByteString_clear(&savedConfiguration);
 } END_TEST
 
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+/* Counts down to the allocation that fails. Zero disables the failure, so only
+ * a single allocation fails. */
+static size_t allocationsUntilFailure = 0;
+
+static UA_Boolean
+allocationFails(void) {
+    return (allocationsUntilFailure > 0 && --allocationsUntilFailure == 0);
+}
+
+static void *
+mallocFailingOnce(size_t size) {
+    return allocationFails() ? NULL : malloc(size);
+}
+
+static void *
+callocFailingOnce(size_t nelem, size_t elsize) {
+    return allocationFails() ? NULL : calloc(nelem, elsize);
+}
+
+/* Load the configuration and then fail every allocation of the export once. The
+ * export has to report the error and must neither crash nor return an
+ * incomplete configuration. */
+static void
+saveWithFailingAllocations(const char *path) {
+    UA_ByteString configuration = loadFile(path);
+    ck_assert(configuration.length > 0);
+    UA_Server_disableAllPubSubComponents(server);
+    UA_StatusCode retVal =
+        UA_Server_loadPubSubConfigFromByteString(server, configuration);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    UA_ByteString_clear(&configuration);
+
+    UA_ByteString expected = UA_BYTESTRING_NULL;
+    retVal = UA_Server_writePubSubConfigurationToByteString(server, &expected);
+    ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+    ck_assert_uint_gt(expected.length, 0);
+
+    size_t failed = 0;
+    while(true) {
+        UA_ByteString savedConfiguration = UA_BYTESTRING_NULL;
+        allocationsUntilFailure = failed + 1;
+        UA_mallocSingleton = mallocFailingOnce;
+        UA_callocSingleton = callocFailingOnce;
+        retVal = UA_Server_writePubSubConfigurationToByteString(server,
+                                                                &savedConfiguration);
+        UA_mallocSingleton = malloc;
+        UA_callocSingleton = calloc;
+
+        /* All allocations succeeded. The sweep is complete. */
+        if(allocationsUntilFailure > 0) {
+            allocationsUntilFailure = 0;
+            ck_assert_int_eq(retVal, UA_STATUSCODE_GOOD);
+            ck_assert(UA_ByteString_equal(&savedConfiguration, &expected));
+            UA_ByteString_clear(&savedConfiguration);
+            break;
+        }
+
+        failed++;
+        ck_assert_msg(retVal == UA_STATUSCODE_BADOUTOFMEMORY,
+                      "Allocation %u failed, but the export returned %s",
+                      (unsigned)failed, UA_StatusCode_name(retVal));
+        UA_ByteString_clear(&savedConfiguration);
+    }
+
+    ck_assert_uint_gt(failed, 0);
+    UA_ByteString_clear(&expected);
+}
+
+START_TEST(SavePublisherWithFailingAllocations) {
+    saveWithFailingAllocations("../../tests/pubsub/check_publisher_configuration.bin");
+} END_TEST
+
+START_TEST(SaveSubscriberWithFailingAllocations) {
+    saveWithFailingAllocations("../../tests/pubsub/check_subscriber_configuration.bin");
+} END_TEST
+#endif
+
 int main(void) {
     TCase *tc_pubsub_file_configuration = tcase_create("File Configuration");
     tcase_add_checked_fixture(tc_pubsub_file_configuration, setup, teardown);
@@ -186,6 +269,10 @@ int main(void) {
     tcase_add_test(tc_pubsub_file_configuration, AddSubscriberUsingBinaryFile);
     tcase_add_test(tc_pubsub_file_configuration, SaveEmptyConfiguration);
     tcase_add_test(tc_pubsub_file_configuration, SaveConfigurationWithEmptyComponents);
+#ifdef UA_ENABLE_MALLOC_SINGLETON
+    tcase_add_test(tc_pubsub_file_configuration, SavePublisherWithFailingAllocations);
+    tcase_add_test(tc_pubsub_file_configuration, SaveSubscriberWithFailingAllocations);
+#endif
 
     Suite *s = suite_create("PubSub file configuration");
     suite_add_tcase(s, tc_pubsub_file_configuration);
